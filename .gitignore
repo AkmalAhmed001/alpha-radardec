@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+
+# Build/dist directories
+dist/
+build/
+target/
+alpha-radar-dist/
+
+# TypeScript/JavaScript compiled files
+*.js.map
+*.tsbuildinfo
+
+# Environment files
+.env
+.env.local
+*.env.*
+
+# Local Database & Certificates
+data.db
+*.db
+*.pem
+
+# IDE/Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Coverage reports
+coverage/
+htmlcov/
+.coverage
+.nyc_output/
+.mypy_cache/
+.pytest_cache/
+.jest/

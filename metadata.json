@@ -1,0 +1,8 @@
+{
+  "name": "Remix: Alpha Radar original",
+  "description": "Advanced Binance scanner with real-time signal feed and the \u0027Short Hunter\u0027 decay engine for tracking pump rotations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

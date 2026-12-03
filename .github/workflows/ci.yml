@@ -1,0 +1,64 @@
+name: Alpha Radar V7.0 CI
+
+on:
+  push:
+    branches:
+      - main
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Use Node.js 20
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Lint GitHub Actions workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.7 .github/workflows/ci.yml .github/workflows/deploy-aws.yml
+
+      - name: Type-check deployed scanner
+        run: npm run lint
+
+      - name: Validate AWS bootstrap script syntax
+        run: bash -n deploy/aws/bootstrap-github-oidc.sh
+
+      - name: Validate AWS CloudFormation template
+        run: |
+          python -m pip install --disable-pip-version-check cfn-lint
+          cfn-lint deploy/aws/stack.yaml
+
+      - name: Build dashboard and API
+        run: npm run build
+
+      - name: Test V7.0 scanner safeguards
+        run: npm run test:scanner
+
+      - name: Enforce scanner-only runtime
+        run: npm run check:scanner-only
+
+      - name: Build production Docker image
+        run: docker build --pull --tag alpha-radar-v7:ci .
+
+      - name: Verify backend bundle is not web-served
+        run: |
+          docker run --rm --entrypoint sh alpha-radar-v7:ci -ec '
+            test -f /app/server.cjs
+            test ! -e /app/dist/server.cjs
+            test ! -e /app/dist/server.cjs.map
+          '

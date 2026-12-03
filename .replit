@@ -1,0 +1,9 @@
+entrypoint = "server.ts"
+modules = ["nodejs:18"]
+
+[deployment]
+run = "npm run build && npm start"
+
+[env]
+PORT = "3000"
+NODE_ENV = "production"

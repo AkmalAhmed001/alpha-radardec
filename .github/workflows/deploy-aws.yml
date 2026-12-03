@@ -1,0 +1,167 @@
+name: Deploy Alpha Radar V7.0 to AWS
+
+on:
+  workflow_run:
+    workflows: ["Alpha Radar V7.0 CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: alpha-radar-v7-aws-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AWS_REGION: ap-southeast-2
+      AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+      STACK_NAME: alpha-radar-v7
+      ALLOWED_CLIENT_CIDR: ${{ vars.ALPHA_RADAR_ALLOWED_CLIENT_CIDR }}
+      CERTIFICATE_ARN: ${{ vars.ALPHA_RADAR_CERTIFICATE_ARN || '' }}
+      DOMAIN_NAME: ${{ vars.ALPHA_RADAR_DASHBOARD_DOMAIN || '' }}
+      HOSTED_ZONE_ID: ${{ vars.ALPHA_RADAR_HOSTED_ZONE_ID || '' }}
+    steps:
+      - name: Checkout verified main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Validate AWS deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$AWS_ROLE_ARN" ]]; then
+            echo "::error::Set the repository Actions variable AWS_ROLE_ARN to the GitHub OIDC deployment role ARN."
+            exit 1
+          fi
+          if [[ -z "$ALLOWED_CLIENT_CIDR" ]]; then
+            echo "::error::Set ALPHA_RADAR_ALLOWED_CLIENT_CIDR (recommended: your IPv4 address as x.x.x.x/32)."
+            exit 1
+          fi
+          python - "$ALLOWED_CLIENT_CIDR" <<'PY'
+          import ipaddress, sys
+          network = ipaddress.ip_network(sys.argv[1], strict=False)
+          if network.version != 4:
+              raise SystemExit("The current CloudFormation security group parameter requires an IPv4 CIDR.")
+          print(f"Dashboard ingress restricted to {network}")
+          PY
+          if [[ -n "$CERTIFICATE_ARN" && ( -z "$DOMAIN_NAME" || -z "$HOSTED_ZONE_ID" ) ]]; then
+            echo "::error::If ALPHA_RADAR_CERTIFICATE_ARN is set, set ALPHA_RADAR_DASHBOARD_DOMAIN and ALPHA_RADAR_HOSTED_ZONE_ID too."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Provision or update AWS infrastructure
+        run: |
+          PARAMETERS=(
+            "AllowedClientCidr=$ALLOWED_CLIENT_CIDR"
+            "CertificateArn=$CERTIFICATE_ARN"
+          )
+          if [[ -n "$CERTIFICATE_ARN" ]]; then
+            PARAMETERS+=("DashboardDomainName=$DOMAIN_NAME" "HostedZoneId=$HOSTED_ZONE_ID")
+          fi
+
+          aws cloudformation deploy \
+            --template-file deploy/aws/stack.yaml \
+            --stack-name "$STACK_NAME" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides "${PARAMETERS[@]}"
+
+      - name: Read stack outputs
+        id: stack
+        run: |
+          output_value() {
+            aws cloudformation describe-stacks \
+              --stack-name "$STACK_NAME" \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue | [0]" \
+              --output text
+          }
+          {
+            echo "ecr_uri=$(output_value EcrRepositoryUri)"
+            echo "cluster=$(output_value EcsClusterName)"
+            echo "service=$(output_value EcsServiceName)"
+            echo "url=$(output_value LoadBalancerUrl)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Amazon ECR
+        env:
+          ECR_URI: ${{ steps.stack.outputs.ecr_uri }}
+        run: |
+          ECR_REGISTRY="${ECR_URI%%/*}"
+          aws ecr get-login-password --region "$AWS_REGION" | \
+            docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+      - name: Build and publish immutable image
+        env:
+          IMAGE_URI: ${{ steps.stack.outputs.ecr_uri }}:git-${{ github.event.workflow_run.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          docker build --pull -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+
+      - name: Update ECS task definition to the verified image
+        env:
+          ECR_URI: ${{ steps.stack.outputs.ecr_uri }}
+          IMAGE_TAG: git-${{ github.event.workflow_run.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          ECS_CLUSTER: ${{ steps.stack.outputs.cluster }}
+          ECS_SERVICE: ${{ steps.stack.outputs.service }}
+        run: |
+          IMAGE_URI="$ECR_URI:$IMAGE_TAG"
+          TASK_DEFINITION_ARN=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+
+          aws ecs describe-task-definition \
+            --task-definition "$TASK_DEFINITION_ARN" \
+            --query 'taskDefinition' --output json > task-definition.json
+
+          jq --arg image "$IMAGE_URI" '
+            .containerDefinitions |= map(
+              if .name == "alpha-radar" then .image = $image else . end
+            )
+            | del(
+                .taskDefinitionArn, .revision, .status, .requiresAttributes,
+                .compatibilities, .registeredAt, .registeredBy, .deregisteredAt
+              )
+          ' task-definition.json > task-definition-register.json
+
+          NEW_TASK_DEFINITION=$(aws ecs register-task-definition \
+            --cli-input-json file://task-definition-register.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --task-definition "$NEW_TASK_DEFINITION" \
+            --desired-count 1 \
+            --force-new-deployment
+
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+
+      - name: Publish deployment summary
+        env:
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          DEPLOY_URL: ${{ steps.stack.outputs.url }}
+        run: |
+          {
+            echo "## Alpha Radar V7.0 deployment"
+            echo ""
+            echo "- Repository: AkmalAhmed001/alpha-radar-remix-29-may"
+            echo "- Source commit: $SOURCE_COMMIT"
+            echo "- Mode: scanner-only; exchange order execution disabled"
+            echo "- URL: $DEPLOY_URL"
+            echo "- Region: $AWS_REGION"
+          } >> "$GITHUB_STEP_SUMMARY"

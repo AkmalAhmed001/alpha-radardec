@@ -1,0 +1,34 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "allowJs": true,
+    "jsx": "react-jsx",
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "strict": false,
+    "types": ["node"]
+  },
+  "include": [
+    "server.ts",
+    "src/App.tsx",
+    "src/main.tsx",
+    "src/components/**/*",
+    "src/contexts/**/*",
+    "src/lib/strategies/engine_v7_mtf.test.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "alpha-radar-core",
+    "alpha-radar-dist"
+  ]
+}

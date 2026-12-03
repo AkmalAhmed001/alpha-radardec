@@ -1,0 +1,14 @@
+node_modules
+dist
+.git
+.github
+data.db
+*.sqlite
+*.sqlite3
+npm-debug.log*
+.env
+.env.*
+!.env.example
+alpha-radar-core
+alpha-radar-dist
+replit.nix

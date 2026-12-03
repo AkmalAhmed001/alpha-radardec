@@ -1,0 +1,52 @@
+{
+  "name": "alpha-radar-core",
+  "version": "8.0.0",
+  "description": "Production-grade algorithmic trading system with advanced mathematics, multi-strategy orchestration, and institutional risk management",
+  "main": "dist/server.js",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "backtest": "npx ts-node src/test_production.ts",
+    "lint": "eslint src --ext .ts,.tsx",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "ccxt": "^4.3.26",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "node-fetch": "^3.3.2",
+    "technicalindicators": "^3.1.0",
+    "ws": "^8.17.1",
+    "axios": "^1.7.7",
+    "sqlite": "^5.1.1",
+    "sqlite3": "^5.1.7"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.14.10",
+    "@types/ws": "^8.5.11",
+    "typescript": "^5.5.3",
+    "vite": "^5.3.4",
+    "vitest": "^2.0.3"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "trading",
+    "algorithmic-trading",
+    "cryptocurrency",
+    "risk-management",
+    "backtesting",
+    "quantitative-finance",
+    "signal-processing",
+    "multi-strategy"
+  ],
+  "author": "Alpha Radar Team",
+  "license": "PROPRIETARY"
+}
