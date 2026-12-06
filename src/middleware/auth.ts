@@ -7,6 +7,8 @@ export interface AuthRequest extends Request {
   user?: DecodedIdToken;
 }
 
+let lastUserSyncWarnAt = 0;
+
 export const requireAuth = async (
   req: AuthRequest,
   res: Response,
@@ -18,13 +20,26 @@ export const requireAuth = async (
   }
 
   const token = authHeader.split('Bearer ')[1];
+  let decodedToken: DecodedIdToken;
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    req.user = decodedToken;
-    await getOrCreateUser(decodedToken.uid, decodedToken.email || '');
-    next();
+    decodedToken = await adminAuth.verifyIdToken(token);
   } catch (error) {
-    console.error('Error verifying Firebase ID token or syncing user:', error);
+    console.error('Error verifying Firebase ID token:', error);
     return res.status(401).json({ error: 'Unauthorized: Invalid token' });
   }
+
+  req.user = decodedToken;
+
+  try {
+    await getOrCreateUser(decodedToken.uid, decodedToken.email || '');
+  } catch (syncError: any) {
+    const now = Date.now();
+    if (now - lastUserSyncWarnAt > 60_000) {
+      lastUserSyncWarnAt = now;
+      const reason = syncError?.cause?.message || syncError?.message || 'database unavailable';
+      console.warn(`[AUTH] Non-fatal user DB sync skipped (${reason}); proceeding with verified Firebase token.`);
+    }
+  }
+
+  next();
 };
