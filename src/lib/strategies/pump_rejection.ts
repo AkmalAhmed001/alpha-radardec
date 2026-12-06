@@ -1,7 +1,13 @@
 import { Kline, RotationContext, Signal, Ticker, MarketRegime } from '../../types';
 import { calculateEMA, calculateRSI, calculateATR, calculateVCI } from '../indicators';
 import { optimizeTpSlLevels } from '../risk/tp_sl_optimizer';
-import axios from 'axios';
+import { fetchSelectiveOpenInterestVelocity, fetchPremiumIndexMap } from '../binance';
+import {
+  buildDeterministicSignalId,
+  getBarCloseTime,
+  getTimeframeIntervalMs,
+  normalizeSymbol,
+} from '../signal_id';
 
 // =============================================================================
 // TIER 2: ASSEMBLING OI / FUNDING RATES (NON-BLOCKING DICTIONARY LAYER)
@@ -19,52 +25,29 @@ const pendingFetches = new Set<string>();
 
 export async function fetchOIFundingData(symbol: string): Promise<OIFundingGate> {
   try {
-    const BINANCE_REST = 'https://fapi.binance.com';
-    const [oiRes, premiumRes] = await Promise.all([
-      axios.get(`${BINANCE_REST}/futures/data/openInterestHist`, {
-        params: { symbol, period: '1h', limit: 5 }, // 4 hours ago is at index 0 (5 periods of 1h)
-        headers: { 'User-Agent': 'AlphaRadar/1.0' },
-        timeout: 3000
-      }).catch(() => null),
-      axios.get(`${BINANCE_REST}/fapi/v1/premiumIndex`, {
-        params: { symbol },
-        headers: { 'User-Agent': 'AlphaRadar/1.0' },
-        timeout: 3000
-      }).catch(() => null)
+    const [oiSnap, premiumMap] = await Promise.all([
+      fetchSelectiveOpenInterestVelocity(symbol),
+      fetchPremiumIndexMap(),
     ]);
 
-    let oiVelocity = 0;
-    if (oiRes && Array.isArray(oiRes.data) && oiRes.data.length >= 2) {
-      const data = oiRes.data;
-      const currentOI = parseFloat(data[data.length - 1].sumOpenInterest);
-      const pastOI = parseFloat(data[0].sumOpenInterest);
-      if (pastOI > 0) {
-        oiVelocity = (currentOI - pastOI) / pastOI;
-      }
-    }
-
-    let fundingRate = 0.0001; // default neutral 0.01%
-    if (premiumRes && premiumRes.data) {
-      const data = premiumRes.data;
-      fundingRate = parseFloat(data.lastFundingRate || (Array.isArray(data) ? data[0]?.lastFundingRate : null) || '0.0001');
-    }
+    const oiVelocity = oiSnap?.oiVelocity4h ?? 0;
+    const premium = premiumMap.get(symbol);
+    const fundingRate = premium ? premium.fundingRate : 0.0001;
 
     return {
       symbol,
       oiVelocity,
       fundingRate,
-      lastUpdated: Date.now()
+      lastUpdated: Date.now(),
+      stale: !premium && !oiSnap,
     };
-  } catch (error: any) {
-    console.warn(`[OI_FUNDING_GATE] Async background update error for ${symbol}:`, error.message);
-    // FAIL CLOSED: mark as stale so the execution gate blocks new entries
-    // instead of silently allowing trades on zero/default data.
+  } catch {
     return {
       symbol,
       oiVelocity: 0,
       fundingRate: 0.0001,
       lastUpdated: Date.now(),
-      stale: true
+      stale: true,
     };
   }
 }
@@ -146,7 +129,7 @@ function calculateVWAP(klines: Kline[]): number {
 export const alphaMeanLossMap = new Map<string, number>();
 
 const CONFIG = {
-  MIN_CHANGE_PCT: 40,
+  MIN_CHANGE_PCT: 60,
   MIN_QUOTE_VOLUME: 5_000_000,
   MIN_VOLUME_MULT: 3.5,     // NEW: Climax volume threshold
   MIN_RSI_SHORT: 75,        // Raised from 65
@@ -396,19 +379,30 @@ export function evaluatePumpRejection(
   const scale = 0.5 + ((confidence - 70) / 30) * 0.5;
   let positionSize = scale;
 
-  console.log(`[ALPHA MEAN v6.0] ${symbol}: Score=${confidence}, Type=${signalType}, Size=${(positionSize * CONFIG.BASE_MARGIN).toFixed(2)} USDT, SL=${riskLevels.stop_loss.toFixed(4)} (${riskLevels.sl_source})`);
+  const normalizedSymbol = normalizeSymbol(symbol);
+  const strategyId = 'alpha-mean-v6';
+  const timeframe = '15m';
+  const intervalMs = getTimeframeIntervalMs(timeframe);
+  const barCloseTime = getBarCloseTime(lastK.time, intervalMs);
+
+  console.log(`[ALPHA MEAN v6.0] ${normalizedSymbol}: Score=${confidence}, Type=${signalType}, Size=${(positionSize * CONFIG.BASE_MARGIN).toFixed(2)} USDT, SL=${riskLevels.stop_loss.toFixed(4)} (${riskLevels.sl_source})`);
 
   return {
-    id: `${symbol}-AM60-${Date.now()}`,
-    symbol,
+    id: buildDeterministicSignalId(normalizedSymbol, strategyId, timeframe, barCloseTime),
+    symbol: normalizedSymbol,
     type: signalType,
+    strategy: strategyId,
     strategy_name: 'ALPHA MEAN',
     leverage: CONFIG.LEVERAGE,
     phase: 'reversion',
     score: confidence,
     positionSize,
     price: lastClose,
-    timestamp: Date.now(),
+    timestamp: barCloseTime,
+    signal_timeframe: timeframe,
+    signal_bar_close_time: barCloseTime,
+    signal_reference_price: lastClose,
+    vol_mult: volMult,
     indicators: {
       rsi: currentRSI,
       stoch_rsi: 0,

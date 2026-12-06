@@ -8,6 +8,13 @@ import {
   calculateVolumeMultiplier,
 } from '../indicators';
 import { optimizeTpSlLevels } from '../risk/tp_sl_optimizer';
+import type { Phase2Flags } from '../../config/phase1';
+import {
+  buildDeterministicSignalId,
+  getBarCloseTime,
+  getTimeframeIntervalMs,
+  normalizeSymbol,
+} from '../signal_id';
 
 /**
  * Alpha Radar — Volatility Squeeze Breakout Entry Strategy
@@ -66,12 +73,17 @@ function emaTrend(klines: Kline[]): 'LONG' | 'SHORT' | 'NEUTRAL' {
   return 'NEUTRAL';
 }
 
+export interface SqueezeEvaluationOptions {
+  flags?: Partial<Phase2Flags>;
+}
+
 export function evaluateSqueezeBreakout(
   symbol: string,
   klines15m: Kline[],
   klines1h: Kline[],
   klines4h: Kline[],
-  ticker?: Ticker
+  ticker?: Ticker,
+  _options?: SqueezeEvaluationOptions
 ): SqueezeBreakoutEvaluation {
   if ([klines15m, klines1h, klines4h].some((s) => s.length < SQUEEZE_BREAKOUT_CONFIG.requiredCandles)) {
     return {
@@ -247,16 +259,26 @@ export function evaluateSqueezeBreakout(
     minTp3R: 3.4,
   });
 
+  const normalizedSymbol = normalizeSymbol(symbol);
+  const strategyId = 'squeeze-breakout-v1';
+  const timeframe = '15m';
+  const intervalMs = getTimeframeIntervalMs(timeframe);
+  const barCloseTime = getBarCloseTime(last.time, intervalMs);
+
   const signal: Signal = {
-    id: `${symbol}-squeeze-${last.time}`,
-    symbol,
+    id: buildDeterministicSignalId(normalizedSymbol, strategyId, timeframe, barCloseTime),
+    symbol: normalizedSymbol,
     type: side,
     strategy_name: 'Alpha Radar Squeeze Breakout',
     phase: 'breakout',
     score: totalScore,
     positionSize: 0,
     price: close,
-    timestamp: Date.now(),
+    timestamp: barCloseTime,
+    signal_timeframe: timeframe,
+    signal_bar_close_time: barCloseTime,
+    signal_reference_price: close,
+    vol_mult: rvol20,
     vci: vciComposite,
     indicators: {
       rsi,
@@ -283,7 +305,7 @@ export function evaluateSqueezeBreakout(
       highestPriceSinceEntry: close,
       lowestPriceSinceEntry: close,
     },
-    strategy: 'squeeze-breakout-v1',
+    strategy: strategyId,
     entryQuality: totalScore,
     reason: `Squeeze Breakout ${side} | score=${totalScore} | BB squeeze=${squeezeRatio.toFixed(2)} | RVOL20=${rvol20.toFixed(2)}x | RSI15m=${rsi.toFixed(1)} | 1h=${trend1h}, 4h=${trend4h} | SL=-${riskLevels.risk_pct.toFixed(2)}% (${riskLevels.sl_source}), R:R=${riskLevels.rr1}R/${riskLevels.rr2}R/${riskLevels.rr3}R`,
     risk_ok: true,

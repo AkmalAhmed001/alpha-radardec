@@ -118,7 +118,7 @@ export function optimizeTpSlLevels(input: TpSlOptimizationInput): OptimizedTpSlR
   }
 
   slDist = Math.min(maxSlDist, Math.max(minSlDist, slDist));
-  const stopLoss = Math.max(safeEntry * 0.0001, safeEntry - dir * slDist);
+  const stopLoss = Math.max(safeEntry * 0.0001, side === 'LONG' ? safeEntry - slDist : safeEntry + slDist);
   const riskDist = Math.abs(safeEntry - stopLoss);
 
   // Asymmetric R-multiple TP ladder

@@ -8,6 +8,13 @@ import {
   calculateVWAP
 } from '../indicators';
 import { optimizeTpSlLevels } from '../risk/tp_sl_optimizer';
+import type { Phase2Flags } from '../../config/phase1';
+import {
+  buildDeterministicSignalId,
+  getBarCloseTime,
+  getTimeframeIntervalMs,
+  normalizeSymbol,
+} from '../signal_id';
 
 /**
  * Alpha Radar V7.0 Adaptive Momentum Engine.
@@ -141,12 +148,17 @@ export interface V7Evaluation {
  * 1h trend confirmation and 4h macro direction. All three timeframes need 200
  * candles. The 24h price-change percentage is metadata only, never a gate.
  */
+export interface V7EvaluationOptions {
+  flags?: Partial<Phase2Flags>;
+}
+
 export function evaluateAlphaRadarV7(
   symbol: string,
   klines15m: Kline[],
   klines1h: Kline[],
   klines4h: Kline[],
-  ticker?: Ticker
+  ticker?: Ticker,
+  _options?: V7EvaluationOptions
 ): V7Evaluation {
   if ([klines15m, klines1h, klines4h].some(series => series.length < V7_CONFIG.requiredCandles)) {
     return { signal: null, status: 'INSUFFICIENT_DATA', reason: 'Requires at least 200 candles on 15m, 1h and 4h' };
@@ -276,16 +288,26 @@ export function evaluateAlphaRadarV7(
     minTp3R: 3.4,
   });
 
+  const normalizedSymbol = normalizeSymbol(symbol);
+  const strategyId = 'v7.0-adaptive-mtf-scanner';
+  const timeframe = '15m';
+  const intervalMs = getTimeframeIntervalMs(timeframe);
+  const barCloseTime = getBarCloseTime(last.time, intervalMs);
+
   const signal: Signal = {
-    id: `${symbol}-v7-${last.time}`,
-    symbol,
+    id: buildDeterministicSignalId(normalizedSymbol, strategyId, timeframe, barCloseTime),
+    symbol: normalizedSymbol,
     type: side,
     strategy_name: 'Alpha Radar V7.0 Adaptive Momentum Engine',
     phase: 'scanner',
     score: totalScore,
     positionSize: 0,
     price: close,
-    timestamp: Date.now(),
+    timestamp: barCloseTime,
+    signal_timeframe: timeframe,
+    signal_bar_close_time: barCloseTime,
+    signal_reference_price: close,
+    vol_mult: relativeVolume20,
     vci: vciScore,
     indicators: {
       rsi,
@@ -312,7 +334,7 @@ export function evaluateAlphaRadarV7(
       highestPriceSinceEntry: close,
       lowestPriceSinceEntry: close
     },
-    strategy: 'v7.0-adaptive-mtf-scanner',
+    strategy: strategyId,
     entryQuality: totalScore,
     reason: `V7.0 ${side} | score=${totalScore} | VCI=${vciScore.toFixed(1)} | RSI15m=${rsi.toFixed(1)} | RVOL20=${relativeVolume20.toFixed(2)}x | ATRexp=${atrResult.ratio.toFixed(2)}x | 15m EMA20/50=${entryEmaTrend} | 1h=${hourlyTrend}/momentum-${hourlyMomentum}/structure-${swingStructure} | 4h=${macroTrend} | ${breakout ? 'breakout-confirmed' : 'no-breakout'} | SL=-${riskLevels.risk_pct.toFixed(2)}% (${riskLevels.sl_source}), R:R=${riskLevels.rr1}R/${riskLevels.rr2}R/${riskLevels.rr3}R`,
     risk_ok: true

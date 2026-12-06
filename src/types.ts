@@ -75,8 +75,8 @@ export interface Signal {
   price: number;
   timestamp: number;
   indicators: {
-    rsi: number;
-    stoch_rsi: number;
+    rsi?: number;
+    stoch_rsi?: number;
     bb_pos: number;
     vwap_dist: number;
     vol_mult: number;
@@ -109,6 +109,10 @@ export interface Signal {
     rr1?: number;
     rr2?: number;
     rr3?: number;
+    planned_risk_pct?: number;
+    planned_rr1?: number;
+    planned_rr2?: number;
+    planned_rr3?: number;
     sl_source?: 'STRUCTURE_SWING' | 'ATR_VOLATILITY' | 'GUARDRAIL_CLAMPED';
     tp_source?: 'LIQUIDITY_SNAPPED' | 'R_MULTIPLE_LADDER';
     dca_target?: number; // Price to trigger Dollar Cost Average
@@ -171,6 +175,56 @@ export interface Signal {
   exchangeOrders?: any[];
   sourceSignalId?: string;
   paperTradeKey?: string;
+  // Phase 1 deterministic identity & experiment metadata
+  signal_timeframe?: string;
+  signal_bar_close_time?: number;
+  engine_version?: string;
+  config_hash?: string;
+  active_flags?: Record<string, boolean>;
+  vol_mult?: number;
+  // Phase 1 admission snapshots
+  open_positions_at_entry?: number;
+  same_direction_open_at_entry?: number;
+  strategy_open_at_entry?: number;
+  // Phase 1 entry & stop realism
+  signal_reference_price?: number;
+  entry_price?: number;
+  entry_slippage_pct?: number;
+  estimated_execution_slippage_pct?: number;
+  stop_slippage_pct?: number;
+  liquidity_tier?: 'LIQUID' | 'OTHER';
+  // Phase 1 sizing A/B telemetry
+  score_size_multiplier?: number;
+  position_size_mode?: 'FLAT' | 'SCORE';
+  initial_qty?: number;
+  remaining_qty?: number;
+  notional_usd?: number;
+  partial_exits?: Array<{
+    timestamp: number;
+    price: number;
+    qty: number;
+    fraction: number;
+    reason: string;
+    pnlPct: number;
+    feePct: number;
+    slippagePct: number;
+  }>;
+  // Phase 1 additive cost & funding accounting (preserves final_pnl)
+  gross_pnl_pct?: number;
+  fees_pct?: number;
+  slippage_pct?: number;
+  funding_pct?: number | null;
+  final_pnl_net_pct?: number | null;
+  funding_accounting_status?: 'COMPLETE' | 'NO_SETTLEMENT' | 'INCOMPLETE';
+  funding_settlements?: Array<{
+    fundingTime: number;
+    fundingRate: number;
+    remainingQty: number;
+    remainingFraction: number;
+    fundingCostPct: number;
+  }>;
+  fee_model_note?: string;
+  cost_accounting_source?: 'SIMULATED' | 'RETRO_ESTIMATE';
 }
 
 export interface MarketPerformer {
@@ -188,11 +242,14 @@ export interface WeeklyPerformance {
 
 export interface PerformanceStats {
   total: number;
+  finalizedTotal?: number;
+  nullPnlCount?: number;
   winRate: number;
   totalProfit: number;
   profitFactor: number;
   avgWin: number;
   avgLoss: number;
+  expectancy?: number;
 }
 
 export interface TopSetup {
@@ -203,12 +260,44 @@ export interface TopSetup {
   confidence: 'low' | 'medium' | 'high';
 }
 
+export interface UtcConcentrationWarning {
+  triggered: boolean;
+  topBucket: string | null;
+  count: number;
+  total: number;
+  pct: number;
+  message: string | null;
+}
+
+export interface NetAfterCostsBucketStats extends PerformanceStats {
+  coveredTrades: number;
+  incompleteFundingTrades: number;
+  unassignedNetTrades?: number;
+  totalClosed?: number;
+  coveragePct?: number;
+}
+
 export interface AnalyticsSummaryV3 {
   overview: PerformanceStats;
+  unweightedOverview?: PerformanceStats;
+  sizeWeightedOverview?: PerformanceStats;
+  netAfterCostsOverview?: NetAfterCostsBucketStats & {
+    simulated?: NetAfterCostsBucketStats;
+    retroEstimate?: NetAfterCostsBucketStats;
+    unassigned?: NetAfterCostsBucketStats;
+  };
   vci: { high: PerformanceStats; mid: PerformanceStats; low: PerformanceStats };
+  compositeVciByStrategy?: Record<string, { high: PerformanceStats; mid: PerformanceStats; low: PerformanceStats }>;
+  rvolBuckets?: { low: PerformanceStats; mid: PerformanceStats; high: PerformanceStats; extreme: PerformanceStats; coveredTrades: number };
   sessions: { Asia: PerformanceStats; EU: PerformanceStats; US: PerformanceStats };
-  patterns: { trap: PerformanceStats; noTrap: PerformanceStats };
+  patterns: {
+    trap: PerformanceStats;
+    noTrap: PerformanceStats;
+    status?: string;
+    implemented?: boolean;
+  };
   topSetup: TopSetup;
+  utcConcentrationWarning?: UtcConcentrationWarning;
   scoreTiers?: Record<string, any>;
   regimeStats?: Record<string, any>;
   phaseStats?: Record<string, any>;

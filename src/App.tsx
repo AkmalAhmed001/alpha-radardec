@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Radar, 
@@ -30,6 +30,8 @@ import { LiveChart } from './components/LiveChart';
 import { PnLDashboard } from './components/PnLDashboard';
 import { FundingDiagnosticsPanel } from './components/FundingDiagnosticsPanel';
 import { useAuth } from './contexts/AuthContext';
+import { fetchApiJson } from './lib/apiFetch';
+import { getRiskDisplaySummary } from './lib/risk/risk_display';
 
 const safeFormatDistance = (timestamp?: number, addSuffix: boolean = true) => {
   if (!timestamp || !Number.isFinite(timestamp)) return '—';
@@ -101,126 +103,161 @@ export default function App() {
 
   const [chartData, setChartData] = useState<any[]>([]);
   const [loadingChart, setLoadingChart] = useState(false);
+  const bootRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    if (!selectedSignal || !user) {
+    return () => {
+      if (bootRetryTimerRef.current) clearTimeout(bootRetryTimerRef.current);
+    };
+  }, []);
+
+  const selectedSignalId = selectedSignal?.id ?? '';
+  const selectedSignalSymbol = selectedSignal?.symbol ?? '';
+
+  useEffect(() => {
+    if (!selectedSignalSymbol || !user) {
       setChartData([]);
       setLoadingChart(false);
       return;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
     setLoadingChart(true);
     getToken()
-      .then(token =>
-        fetch(`/api/chart/${encodeURIComponent(selectedSignal.symbol)}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {}
-        })
+      .then((token) =>
+        fetchApiJson<any[]>(
+          `/api/chart/${encodeURIComponent(selectedSignalSymbol)}`,
+          { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+          { signal: controller.signal, maxRetries: 2, baseDelayMs: 1000 }
+        )
       )
-      .then(async res => {
-        if (!res.ok) return [];
-        return res.json();
-      })
-      .then(data => {
-        if (!cancelled) {
-          setChartData(Array.isArray(data) ? data : []);
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setChartData(res.ok && Array.isArray(res.data) ? res.data : []);
           setLoadingChart(false);
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setChartData([]);
           setLoadingChart(false);
         }
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [selectedSignal, user, getToken]);
+  }, [selectedSignalSymbol, selectedSignalId, user, getToken]);
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async (force: boolean = false) => {
     if (!user) return;
+    if (bootRetryTimerRef.current) {
+      clearTimeout(bootRetryTimerRef.current);
+      bootRetryTimerRef.current = null;
+    }
+
     try {
       const token = await getToken();
       if (!token) return;
-      const queryParams = analyticsMode !== 'ALL' ? `?analyticsMode=${analyticsMode}` : '';
-      
-      const response = await fetch(`/api/dashboard-refresh${queryParams}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      
-      if (response.status === 429) {
-        console.warn('[RATE LIMIT] Dashboard refresh rate limited. Retrying in 2s...');
-        setTimeout(fetchData, 2000);
+      const params = new URLSearchParams();
+      if (analyticsMode !== 'ALL') params.set('analyticsMode', analyticsMode);
+      if (force) params.set('force', '1');
+      const queryParams = params.toString() ? `?${params.toString()}` : '';
+
+      const result = await fetchApiJson<any>(
+        `/api/dashboard-refresh${queryParams}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        { maxRetries: 4, baseDelayMs: 1500 }
+      );
+
+      if (!result.ok) {
+        if (result.transientBoot) {
+          // Server is restarting / warming up — schedule quiet retry without spamming console errors
+          bootRetryTimerRef.current = setTimeout(() => {
+            void fetchData(force);
+          }, 3000);
+          return;
+        }
+        console.warn('[API] Dashboard refresh skipped:', result.error);
+        setLoading(false);
         return;
       }
 
-      const contentType = response.headers.get('content-type');
-      if (!response.ok) {
-        if (contentType && contentType.includes('application/json')) {
-          const errorData = await response.json();
-          throw new Error(`API Error ${response.status}: ${errorData.error || response.statusText}`);
-        } else {
-          const text = await response.text();
-          throw new Error(`API Error ${response.status}: ${text.slice(0, 100)}`);
-        }
-      }
-
-      if (!contentType || !contentType.includes('application/json')) {
-        const text = await response.text();
-        console.error('[NETWORK ERROR] Received non-JSON response:', text.slice(0, 500));
-        throw new Error(`Invalid Response Format (Expected JSON, got ${contentType})`);
-      }
-
-      const data = await response.json();
-      
-      setSignals(data.signals || []);
-      setHistory(data.history || []);
+      const data = result.data;
+      const nextSignals: Signal[] = data.signals || [];
+      const nextOpenTrades: Signal[] = data.openTrades || [];
+      const nextHistory: Signal[] = data.history || [];
+      setSignals(nextSignals);
+      setHistory(nextHistory);
       setAnalytics(data.analytics);
       setStatus(data.status);
       setLastScan(data.lastScanTime);
       setMarket(data.market || []);
       setShortCandidates(data.shorts || []);
+      setSelectedSignal((prev) => {
+        if (!prev) return prev;
+        const match =
+          nextSignals.find(
+            (s) =>
+              s.id === prev.id ||
+              (prev.sourceSignalId && s.id === prev.sourceSignalId) ||
+              (prev.paperTradeKey && s.paperTradeKey === prev.paperTradeKey)
+          ) ||
+          nextOpenTrades.find(
+            (s) =>
+              s.id === prev.id ||
+              s.sourceSignalId === prev.id ||
+              (prev.paperTradeKey && s.paperTradeKey === prev.paperTradeKey)
+          ) ||
+          nextHistory.find(
+            (s) =>
+              s.id === prev.id ||
+              s.sourceSignalId === prev.id ||
+              (prev.paperTradeKey && s.paperTradeKey === prev.paperTradeKey)
+          );
+        return match ?? prev;
+      });
       setLoading(false);
       setLastRefresh(Date.now());
     } catch (error: any) {
       const msg = error instanceof Error ? error.message : String(error);
-      console.error('[NETWORK ERROR] Failed to fetch data:', msg);
+      console.warn('[API] Failed to fetch data:', msg);
       setLoading(false);
     }
-  };
+  }, [user, getToken, analyticsMode]);
 
-  const fetchWeeklyPerformance = async () => {
+  const fetchWeeklyPerformance = useCallback(async () => {
     if (!user) return;
     try {
       setLoadingWeekly(true);
       const token = await getToken();
       if (!token) return;
-      const res = await fetch('/api/performance/weekly', {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      setWeeklyPerformance(data);
-    } catch (error) {
-      console.error('Failed weekly performance fetch', error);
+      const res = await fetchApiJson<WeeklyPerformance>(
+        '/api/performance/weekly',
+        { headers: { Authorization: `Bearer ${token}` } },
+        { maxRetries: 3, baseDelayMs: 1500 }
+      );
+      if (res.ok && res.data) {
+        setWeeklyPerformance(res.data);
+      }
+    } catch {
+      // Non-critical widget; ignore transient startup error
     } finally {
       setLoadingWeekly(false);
     }
-  };
+  }, [user, getToken]);
 
   useEffect(() => {
     if (!user) return;
-    fetchData();
-    fetchWeeklyPerformance();
-  }, [analyticsMode, user]);
+    void fetchData(false);
+    void fetchWeeklyPerformance();
+  }, [analyticsMode, user, fetchData, fetchWeeklyPerformance]);
 
   useEffect(() => {
     if (!user) return;
-    const interval = setInterval(fetchData, 60000); // Reduced frequency
+    const interval = setInterval(() => void fetchData(false), 15000);
     return () => clearInterval(interval);
-  }, [analyticsMode, lastRefresh, user]);
+  }, [fetchData, user]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -253,8 +290,10 @@ export default function App() {
     if (dashFilters.coin && !s.symbol.toUpperCase().includes(dashFilters.coin.toUpperCase())) return false;
 
     // Advanced filters
-    if (advFilters.rsiMin !== '' && (s.indicators?.rsi ?? 0) < Number(advFilters.rsiMin)) return false;
-    if (advFilters.rsiMax !== '' && (s.indicators?.rsi ?? 0) > Number(advFilters.rsiMax)) return false;
+    if (s.strategy !== 'funding-squeeze-v1') {
+      if (advFilters.rsiMin !== '' && (s.indicators?.rsi ?? 0) < Number(advFilters.rsiMin)) return false;
+      if (advFilters.rsiMax !== '' && (s.indicators?.rsi ?? 0) > Number(advFilters.rsiMax)) return false;
+    }
     if (advFilters.bbPosMin !== '' && (s.indicators?.bb_pos ?? 0) < Number(advFilters.bbPosMin)) return false;
     if (advFilters.bbPosMax !== '' && (s.indicators?.bb_pos ?? 0) > Number(advFilters.bbPosMax)) return false;
     if (advFilters.pnlMin !== '' && (s.pnl === undefined || s.pnl < Number(advFilters.pnlMin))) return false;
@@ -381,7 +420,8 @@ export default function App() {
             </button>
           </div>
           <button 
-            onClick={() => { setLoading(true); fetchData(); }}
+            onClick={() => { setLoading(true); void fetchData(true); void fetchWeeklyPerformance(); }}
+            aria-label="Force refresh dashboard data"
             className="p-2 hover:bg-white/5 rounded transition-colors group"
           >
             <RefreshCw className={`w-5 h-5 opacity-60 group-hover:opacity-100 ${loading ? 'animate-spin' : ''}`} />
@@ -401,8 +441,8 @@ export default function App() {
             </div>
           </div>
           <div className="flex-1 overflow-y-auto px-2 py-2 divide-y divide-white/5 thin-scrollbar">
-            {[...market].sort((a,b) => b.priceChangePercent - a.priceChangePercent).map(symbol => (
-              <div key={symbol.symbol} className="flex items-center justify-between p-3 hover:bg-white/5 rounded-md transition-all group">
+            {[...market].sort((a,b) => b.priceChangePercent - a.priceChangePercent).map((symbol, idx) => (
+              <div key={`${symbol.symbol}-${idx}`} className="flex items-center justify-between p-3 hover:bg-white/5 rounded-md transition-all group">
                 <div className="flex flex-col">
                   <span className="data-value font-bold">{symbol.symbol.split('USDT')[0]}</span>
                   <span className="text-[10px] opacity-40 font-mono tracking-wider">USDT PERP</span>
@@ -716,9 +756,17 @@ export default function App() {
 
                     <div className="mt-5 grid grid-cols-2 md:grid-cols-4 gap-4 p-3 bg-black/40 rounded border border-white/5">
                       <div>
-                        <p className="label-micro mb-0.5">RSI (14)</p>
-                        <p className={`data-value ${(signal.indicators?.rsi ?? 50) < 35 ? 'text-green-400' : (signal.indicators?.rsi ?? 50) > 65 ? 'text-red-400' : ''}`}>
-                          {signal.indicators?.rsi !== undefined ? signal.indicators.rsi.toFixed(1) : '—'}
+                        <p className="label-micro mb-0.5">
+                          {signal.strategy === 'funding-squeeze-v1' ? 'Funding (8h)' : 'RSI (14)'}
+                        </p>
+                        <p className={`data-value ${
+                          signal.strategy === 'funding-squeeze-v1'
+                            ? (signal.indicators?.funding_rate ?? 0) <= 0 ? 'text-green-400' : 'text-red-400'
+                            : (signal.indicators?.rsi ?? 50) < 35 ? 'text-green-400' : (signal.indicators?.rsi ?? 50) > 65 ? 'text-red-400' : ''
+                        }`}>
+                          {signal.strategy === 'funding-squeeze-v1'
+                            ? `${signal.indicators?.funding_rate !== undefined ? (((signal.indicators.funding_rate >= 0 ? '+' : '') + (signal.indicators.funding_rate * 100).toFixed(4) + '%')) : '—'}`
+                            : signal.indicators?.rsi !== undefined ? signal.indicators.rsi.toFixed(1) : '—'}
                         </p>
                       </div>
                       <div>
@@ -825,7 +873,7 @@ export default function App() {
                       }
                       return true;
                     })
-                    .sort((a,b) => (b.timestamp || 0) - (a.timestamp || 0))
+                    .sort((a, b) => (b.closed_at || b.timestamp || 0) - (a.closed_at || a.timestamp || 0))
                     .map((entry: any) => {
                       const finalPnl = typeof entry.final_pnl === 'number' && Number.isFinite(entry.final_pnl) ? entry.final_pnl : 0;
                       return (
@@ -956,9 +1004,9 @@ export default function App() {
                 <p className="label-micro px-4 text-center">No qualifying V7.0 SHORT signals</p>
               </div>
             ) : (
-              [...shortCandidates].sort((a,b) => b.pump_pct - a.pump_pct).map(cand => (
+              [...shortCandidates].sort((a,b) => b.pump_pct - a.pump_pct).map((cand, idx) => (
                 <div 
-                  key={cand.symbol} 
+                  key={`${cand.symbol}-${cand.pump_timestamp ?? 0}-${idx}`} 
                   onClick={() => {
                     setDashFilters(prev => ({ ...prev, coin: cand.symbol.replace('USDT', '') }));
                     setViewMode('LIVE');
@@ -1035,9 +1083,9 @@ export default function App() {
                       <div className="space-y-1.5">
                         {weeklyPerformance.gainers.length === 0 ? (
                            <p className="text-[9px] text-zinc-600 italic">No gainers identified</p>
-                        ) : weeklyPerformance.gainers.map(p => (
+                        ) : weeklyPerformance.gainers.map((p, idx) => (
                           <div 
-                            key={p.symbol} 
+                            key={`${p.symbol}-${idx}`} 
                             onClick={() => {
                               setDashFilters(prev => ({ ...prev, coin: p.symbol.replace('USDT', '') }));
                               setViewMode('LIVE');
@@ -1068,9 +1116,9 @@ export default function App() {
                       <div className="space-y-1.5">
                         {weeklyPerformance.losers.length === 0 ? (
                            <p className="text-[9px] text-zinc-600 italic">No losers identified</p>
-                        ) : weeklyPerformance.losers.map(p => (
+                        ) : weeklyPerformance.losers.map((p, idx) => (
                           <div 
-                            key={p.symbol} 
+                            key={`${p.symbol}-${idx}`} 
                             onClick={() => {
                               setDashFilters(prev => ({ ...prev, coin: p.symbol.replace('USDT', '') }));
                               setViewMode('LIVE');
@@ -1130,7 +1178,19 @@ export default function App() {
                   <span className={`text-xs font-bold px-2 py-1 rounded ${selectedSignal.type === 'LONG' ? 'bg-green-500/20 text-green-500' : 'bg-red-500/20 text-red-500'}`}>
                     {selectedSignal.type} CONFIGURATION
                   </span>
-                  <p className="data-value text-xl mt-1 tracking-tight">${selectedSignal.price.toLocaleString()}</p>
+                  <p className="data-value text-xl mt-1 tracking-tight">
+                    ${selectedSignal.price.toLocaleString(undefined, { minimumFractionDigits: selectedSignal.price < 1 ? 4 : 2, maximumFractionDigits: 6 })}
+                  </p>
+                  {selectedSignal.currentPrice !== undefined && selectedSignal.currentPrice > 0 && (
+                    <p className="text-[11px] font-mono text-zinc-400">
+                      Live: ${selectedSignal.currentPrice.toLocaleString(undefined, { minimumFractionDigits: selectedSignal.currentPrice < 1 ? 4 : 2, maximumFractionDigits: 6 })}
+                      {selectedSignal.pnl !== undefined && (
+                        <span className={`ml-1.5 font-bold ${selectedSignal.pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                          ({selectedSignal.pnl >= 0 ? '+' : ''}{selectedSignal.pnl.toFixed(2)}%)
+                        </span>
+                      )}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1249,12 +1309,41 @@ export default function App() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
                   {/* Indicators Detail */}
                   <div className="space-y-4">
-                    <h4 className="label-micro text-zinc-400 border-l border-green-500 pl-3">Technical Convergence</h4>
+                    <h4 className="label-micro text-zinc-400 border-l border-green-500 pl-3">
+                      {selectedSignal.strategy === 'funding-squeeze-v1' ? 'Funding Squeeze Metrics' : 'Technical Convergence'}
+                    </h4>
                     <div className="space-y-3">
-                      <IndicatorRow label="RSI Average" value={(selectedSignal.indicators?.rsi ?? 0).toFixed(2)} status={(selectedSignal.indicators?.rsi ?? 50) < 35 || (selectedSignal.indicators?.rsi ?? 50) > 65 ? 'prime' : 'neutral'} />
-                      <IndicatorRow label="Stochastic RSI" value={(selectedSignal.indicators?.stoch_rsi ?? 0).toFixed(2)} status={(selectedSignal.indicators?.stoch_rsi ?? 50) < 20 || (selectedSignal.indicators?.stoch_rsi ?? 50) > 80 ? 'prime' : 'neutral'} />
-                      <IndicatorRow label="Bollinger Dev" value={(selectedSignal.indicators?.bb_pos ?? 0).toFixed(3)} status={(selectedSignal.indicators?.bb_pos ?? 0.5) < 0.1 || (selectedSignal.indicators?.bb_pos ?? 0.5) > 0.9 ? 'prime' : 'neutral'} />
-                      <IndicatorRow label="VWAP Anomaly" value={`${(selectedSignal.indicators?.vwap_dist ?? 0).toFixed(2)}%`} status={Math.abs(selectedSignal.indicators?.vwap_dist ?? 0) > 0.05 ? 'prime' : 'neutral'} />
+                      {selectedSignal.strategy === 'funding-squeeze-v1' ? (
+                        <>
+                          <IndicatorRow
+                            label="8h Funding Rate"
+                            value={`${(selectedSignal.indicators?.funding_rate ?? 0) >= 0 ? '+' : ''}${(((selectedSignal.indicators?.funding_rate ?? 0) * 100)).toFixed(4)}%`}
+                            status="prime"
+                          />
+                          <IndicatorRow
+                            label="Mark-Index Basis"
+                            value={`${(selectedSignal.indicators?.basis_pct ?? 0) >= 0 ? '+' : ''}${(selectedSignal.indicators?.basis_pct ?? 0).toFixed(3)}%`}
+                            status="prime"
+                          />
+                          <IndicatorRow
+                            label="4h OI Velocity"
+                            value={`${(selectedSignal.indicators?.oi_velocity ?? 0) >= 0 ? '+' : ''}${(((selectedSignal.indicators?.oi_velocity ?? 0) * 100)).toFixed(2)}%`}
+                            status={(selectedSignal.indicators?.oi_velocity ?? 0) > 0.02 ? 'prime' : 'neutral'}
+                          />
+                          <IndicatorRow
+                            label="Settlement Window"
+                            value={selectedSignal.indicators?.settlement_mins ? `${Math.round(selectedSignal.indicators.settlement_mins)}m` : '—'}
+                            status="neutral"
+                          />
+                        </>
+                      ) : (
+                        <>
+                          <IndicatorRow label="RSI Average" value={(selectedSignal.indicators?.rsi ?? 0).toFixed(2)} status={(selectedSignal.indicators?.rsi ?? 50) < 35 || (selectedSignal.indicators?.rsi ?? 50) > 65 ? 'prime' : 'neutral'} />
+                          <IndicatorRow label="Stochastic RSI" value={(selectedSignal.indicators?.stoch_rsi ?? 0).toFixed(2)} status={(selectedSignal.indicators?.stoch_rsi ?? 50) < 20 || (selectedSignal.indicators?.stoch_rsi ?? 50) > 80 ? 'prime' : 'neutral'} />
+                          <IndicatorRow label="Bollinger Dev" value={(selectedSignal.indicators?.bb_pos ?? 0).toFixed(3)} status={(selectedSignal.indicators?.bb_pos ?? 0.5) < 0.1 || (selectedSignal.indicators?.bb_pos ?? 0.5) > 0.9 ? 'prime' : 'neutral'} />
+                          <IndicatorRow label="VWAP Anomaly" value={`${(selectedSignal.indicators?.vwap_dist ?? 0).toFixed(2)}%`} status={Math.abs(selectedSignal.indicators?.vwap_dist ?? 0) > 0.05 ? 'prime' : 'neutral'} />
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -1278,9 +1367,11 @@ export default function App() {
                       <span className="label-micro text-zinc-300">Execution Strategy</span>
                     </div>
                     <p className="text-xs text-zinc-400 leading-relaxed font-mono">
-                      {selectedSignal.type === 'LONG' 
-                        ? `Mean reversion trigger on ${selectedSignal.symbol}. RSI at ${(selectedSignal.indicators?.rsi ?? 0).toFixed(1)} indicates significant oversold conditions at structural support.`
-                        : `Distribution identified. ${selectedSignal.trap_confirmed ? 'Bull Trap price rejection confirmed at highs.' : ''} VCI of ${selectedSignal.vci?.toFixed(2) || 'N/A'} confirms decay phase.`
+                      {selectedSignal.strategy === 'funding-squeeze-v1'
+                        ? `Funding squeeze setup on ${selectedSignal.symbol}. 8h funding rate at ${((selectedSignal.indicators?.funding_rate ?? 0) * 100).toFixed(4)}% with crowded open interest positioning confirms institutional carry exhaustion and squeeze potential.`
+                        : selectedSignal.type === 'LONG' 
+                          ? `Mean reversion trigger on ${selectedSignal.symbol}. RSI at ${(selectedSignal.indicators?.rsi ?? 0).toFixed(1)} indicates significant oversold conditions at structural support.`
+                          : `Distribution identified. ${selectedSignal.trap_confirmed ? 'Bull Trap price rejection confirmed at highs.' : ''} VCI of ${selectedSignal.vci?.toFixed(2) || 'N/A'} confirms decay phase.`
                       }
                     </p>
                   </div>
@@ -1301,44 +1392,65 @@ export default function App() {
                         </span>
                       )}
                     </div>
-                    {selectedSignal.risk && (
-                      <div className="space-y-2">
-                        <div className="flex justify-between items-center text-[11px]">
-                          <span className="text-zinc-500 font-mono">
-                            STOP LOSS{selectedSignal.risk.risk_pct ? ` (-${selectedSignal.risk.risk_pct.toFixed(2)}%)` : ''}
-                          </span>
-                          <span className="text-red-400 font-bold font-mono">
-                            ${(selectedSignal.risk.stop_loss ?? 0).toLocaleString(undefined, { minimumFractionDigits: 4 })}
-                          </span>
-                        </div>
-                        <div className="flex justify-between items-center text-[11px]">
-                          <span className="text-zinc-500 font-mono">
-                            TARGET 1{selectedSignal.risk.rr1 ? ` (${selectedSignal.risk.rr1}R)` : ''}
-                          </span>
-                          <span className="text-zinc-200 font-bold font-mono">
-                            ${(selectedSignal.risk.tp1 ?? 0).toLocaleString(undefined, { minimumFractionDigits: 4 })}
-                          </span>
-                        </div>
-                        <div className="flex justify-between items-center text-[11px]">
-                          <span className="text-zinc-500 font-mono">
-                            TARGET 2{selectedSignal.risk.rr2 ? ` (${selectedSignal.risk.rr2}R)` : ''}
-                          </span>
-                          <span className="text-green-400 font-bold font-mono">
-                            ${(selectedSignal.risk.tp2 ?? 0).toLocaleString(undefined, { minimumFractionDigits: 4 })}
-                          </span>
-                        </div>
-                        {selectedSignal.risk.tp3 !== undefined && (
+                    {selectedSignal.risk && (() => {
+                      const riskSummary = getRiskDisplaySummary(selectedSignal);
+                      const initialSl = riskSummary?.initialStopLoss ?? selectedSignal.risk.stop_loss ?? 0;
+                      const initialPct = riskSummary?.initialRiskPct ?? selectedSignal.risk.risk_pct ?? 0;
+                      const trailingActive = Boolean(riskSummary?.hasTrailed);
+                      const lockedPct = riskSummary?.activeStopPnlPct ?? 0;
+                      const lockedR = riskSummary?.activeStopRMultiple;
+                      return (
+                        <div className="space-y-2">
                           <div className="flex justify-between items-center text-[11px]">
                             <span className="text-zinc-500 font-mono">
-                              TARGET 3{selectedSignal.risk.rr3 ? ` (${selectedSignal.risk.rr3}R)` : ''}
+                              {trailingActive ? 'INITIAL SL' : 'STOP LOSS'}
+                              {initialPct > 0 ? ` (-${initialPct.toFixed(2)}%)` : ''}
                             </span>
-                            <span className="text-emerald-300 font-bold font-mono">
-                              ${selectedSignal.risk.tp3.toLocaleString(undefined, { minimumFractionDigits: 4 })}
+                            <span className="text-red-400 font-bold font-mono">
+                              ${initialSl.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 6 })}
                             </span>
                           </div>
-                        )}
-                      </div>
-                    )}
+                          {trailingActive && riskSummary && riskSummary.activeStopLoss > 0 && (
+                            <div className="flex justify-between items-center text-[11px]">
+                              <span className="text-amber-300/90 font-mono">
+                                {riskSummary.activeStopMode === 'BREAKEVEN' ? 'BREAKEVEN SL' : 'TRAILING SL'}{' '}
+                                ({lockedPct >= 0 ? `+${lockedPct.toFixed(2)}% locked` : `${lockedPct.toFixed(2)}%`}
+                                {lockedR !== null ? ` • ${lockedR >= 0 ? '+' : ''}${lockedR}R` : ''})
+                              </span>
+                              <span className="text-amber-300 font-bold font-mono">
+                                ${riskSummary.activeStopLoss.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 6 })}
+                              </span>
+                            </div>
+                          )}
+                          <div className="flex justify-between items-center text-[11px]">
+                            <span className="text-zinc-500 font-mono">
+                              TARGET 1{selectedSignal.risk.rr1 ? ` (${selectedSignal.risk.rr1}R)` : ''}
+                            </span>
+                            <span className="text-zinc-200 font-bold font-mono">
+                              ${(selectedSignal.risk.tp1 ?? 0).toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 6 })}
+                            </span>
+                          </div>
+                          <div className="flex justify-between items-center text-[11px]">
+                            <span className="text-zinc-500 font-mono">
+                              TARGET 2{selectedSignal.risk.rr2 ? ` (${selectedSignal.risk.rr2}R)` : ''}
+                            </span>
+                            <span className="text-green-400 font-bold font-mono">
+                              ${(selectedSignal.risk.tp2 ?? 0).toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 6 })}
+                            </span>
+                          </div>
+                          {selectedSignal.risk.tp3 !== undefined && (
+                            <div className="flex justify-between items-center text-[11px]">
+                              <span className="text-zinc-500 font-mono">
+                                TARGET 3{selectedSignal.risk.rr3 ? ` (${selectedSignal.risk.rr3}R)` : ''}
+                              </span>
+                              <span className="text-emerald-300 font-bold font-mono">
+                                ${selectedSignal.risk.tp3.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 6 })}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 

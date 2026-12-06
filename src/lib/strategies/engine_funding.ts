@@ -11,13 +11,19 @@
 
 import { Kline, Signal, Ticker } from '../../types';
 import {
-  calculateRSI,
   calculateATR,
   calculateEMA,
   calculateRollingVWAP,
   calculateVolumeMultiplier,
 } from '../indicators';
 import { optimizeTpSlLevels } from '../risk/tp_sl_optimizer';
+import type { Phase2Flags } from '../../config/phase1';
+import {
+  buildDeterministicSignalId,
+  getBarCloseTime,
+  getTimeframeIntervalMs,
+  normalizeSymbol,
+} from '../signal_id';
 
 export type FundingPresetId = 'strict_sniper' | 'balanced' | 'pre_settlement';
 
@@ -32,9 +38,6 @@ export interface FundingPresetConfig {
   maxMinutesToSettlement: number | null;
   minOiVelocity: number;
   requireMtfExhaustion: boolean;
-  rsiPeriod: number;
-  maxRsiForLong: number;
-  minRsiForShort: number;
   maxVwapDistPct: number;
   minVolumeMult: number;
   minConfidence: number;
@@ -59,9 +62,6 @@ export const FUNDING_PRESETS: Record<FundingPresetId, FundingPresetConfig> = {
     maxMinutesToSettlement: null,
     minOiVelocity: 0.02, // +2.0% 4h OI buildup
     requireMtfExhaustion: true,
-    rsiPeriod: 14,
-    maxRsiForLong: 54,
-    minRsiForShort: 46,
     maxVwapDistPct: 5.5,
     minVolumeMult: 1.5,
     minConfidence: 72,
@@ -84,9 +84,6 @@ export const FUNDING_PRESETS: Record<FundingPresetId, FundingPresetConfig> = {
     maxMinutesToSettlement: null,
     minOiVelocity: 0.005, // +0.5% 4h OI buildup
     requireMtfExhaustion: true,
-    rsiPeriod: 14,
-    maxRsiForLong: 58,
-    minRsiForShort: 42,
     maxVwapDistPct: 7.0,
     minVolumeMult: 1.35,
     minConfidence: 65,
@@ -109,9 +106,6 @@ export const FUNDING_PRESETS: Record<FundingPresetId, FundingPresetConfig> = {
     maxMinutesToSettlement: 150,
     minOiVelocity: 0.01,
     requireMtfExhaustion: true,
-    rsiPeriod: 14,
-    maxRsiForLong: 56,
-    minRsiForShort: 44,
     maxVwapDistPct: 6.5,
     minVolumeMult: 1.4,
     minConfidence: 68,
@@ -144,7 +138,6 @@ export type FundingGateStage =
   | 'MTF_REGIME'
   | 'OI_CROWDING'
   | 'CANDLE_TRIGGER'
-  | 'RSI_EXTREME'
   | 'VWAP_DIST'
   | 'VOLUME'
   | 'CONFIDENCE'
@@ -159,6 +152,7 @@ export interface FundingEvaluationContext {
   minutesToSettlement?: number;
   oiVelocity?: number | null;
   preset?: FundingPresetId | FundingPresetConfig;
+  flags?: Partial<Phase2Flags>;
 }
 
 export interface FundingEvaluation {
@@ -323,52 +317,50 @@ export function evaluateFundingSqueeze(
 
     const closes1h = context.klines1h.map((k) => k.close);
     const ema20_1h = calculateEMA(closes1h, 20).at(-1);
-    const rsi1h = calculateRSI(closes1h, 14).at(-1);
     const last1h = context.klines1h.at(-1)!;
     const prev1h = context.klines1h.at(-2)!;
 
     if (
       ema20_4h !== undefined &&
       ema50_4h !== undefined &&
-      ema20_1h !== undefined &&
-      rsi1h !== undefined
+      ema20_1h !== undefined
     ) {
       if (squeezeSide === 'LONG') {
         const strongBear4h = ema20_4h < ema50_4h * 0.992;
         const acceleratingDown1h =
-          last1h.close < ema20_1h * 0.992 && last1h.close < prev1h.close && rsi1h < 32;
+          last1h.close < ema20_1h * 0.992 && last1h.close < prev1h.close;
         if (strongBear4h && acceleratingDown1h) {
           return {
             signal: null,
             status: 'NO_SIGNAL',
             gateStage: 'MTF_REGIME',
             side: squeezeSide,
-            reason: `${symbol}: LONG squeeze blocked — 4h bearish & 1h RSI ${rsi1h.toFixed(1)} accelerating lower without exhaustion`,
+            reason: `${symbol}: LONG squeeze blocked — strong 4h bearish trend & 1h price accelerating lower`,
             basisPct,
             oiVelocity,
             minutesToSettlement,
           };
         }
-        if (ema20_4h >= ema50_4h || rsi1h > 38) {
+        if (ema20_4h >= ema50_4h || last1h.close > ema20_1h) {
           mtfAlignedBonus = true;
         }
       } else {
         const strongBull4h = ema20_4h > ema50_4h * 1.008;
         const acceleratingUp1h =
-          last1h.close > ema20_1h * 1.008 && last1h.close > prev1h.close && rsi1h > 68;
+          last1h.close > ema20_1h * 1.008 && last1h.close > prev1h.close;
         if (strongBull4h && acceleratingUp1h) {
           return {
             signal: null,
             status: 'NO_SIGNAL',
             gateStage: 'MTF_REGIME',
             side: squeezeSide,
-            reason: `${symbol}: SHORT squeeze blocked — 4h bullish & 1h RSI ${rsi1h.toFixed(1)} accelerating higher without exhaustion`,
+            reason: `${symbol}: SHORT squeeze blocked — strong 4h bullish trend & 1h price accelerating higher`,
             basisPct,
             oiVelocity,
             minutesToSettlement,
           };
         }
-        if (ema20_4h <= ema50_4h || rsi1h < 62) {
+        if (ema20_4h <= ema50_4h || last1h.close < ema20_1h) {
           mtfAlignedBonus = true;
         }
       }
@@ -393,9 +385,6 @@ export function evaluateFundingSqueeze(
   }
 
   // ── 8. Technical indicators & 15m candle confirmation ────────────────────
-  const closes = klines15m.map((k) => k.close);
-  const rsiArr = calculateRSI(closes, config.rsiPeriod);
-  const rsi = rsiArr.at(-1) ?? 50;
   const atr = calculateATR(klines15m, 14);
   const vwap = calculateRollingVWAP(klines15m, config.vwapPeriodBars);
   const lastBar = klines15m.at(-1)!;
@@ -449,32 +438,7 @@ export function evaluateFundingSqueeze(
     }
   }
 
-  // ── 9. RSI, VWAP & Volume confirmation gates ─────────────────────────────
-  if (squeezeSide === 'LONG' && rsi > config.maxRsiForLong) {
-    return {
-      signal: null,
-      status: 'NO_SIGNAL',
-      gateStage: 'RSI_EXTREME',
-      side: squeezeSide,
-      reason: `${symbol}: LONG squeeze blocked — RSI ${rsi.toFixed(1)} overbought (>${config.maxRsiForLong})`,
-      basisPct,
-      oiVelocity,
-      minutesToSettlement,
-    };
-  }
-  if (squeezeSide === 'SHORT' && rsi < config.minRsiForShort) {
-    return {
-      signal: null,
-      status: 'NO_SIGNAL',
-      gateStage: 'RSI_EXTREME',
-      side: squeezeSide,
-      reason: `${symbol}: SHORT squeeze blocked — RSI ${rsi.toFixed(1)} oversold (<${config.minRsiForShort})`,
-      basisPct,
-      oiVelocity,
-      minutesToSettlement,
-    };
-  }
-
+  // ── 9. VWAP & Volume confirmation gates ──────────────────────────────────
   if (vwapDistPct > config.maxVwapDistPct) {
     return {
       signal: null,
@@ -538,14 +502,10 @@ export function evaluateFundingSqueeze(
     confidence += 4;
   }
 
-  // 15m RSI, RVOL & MTF alignment (0–15 pts)
-  const rsiScore =
-    squeezeSide === 'LONG'
-      ? Math.max(0, 6 - (rsi / config.maxRsiForLong) * 6)
-      : Math.max(0, ((rsi - config.minRsiForShort) / (100 - config.minRsiForShort)) * 6);
-  const volScore = Math.min(5, Math.max(0, (volMult - 1) * 3.5));
-  const mtfScore = mtfAlignedBonus ? 4 : 2;
-  confidence += rsiScore + volScore + mtfScore;
+  // Volume expansion & MTF alignment (0–15 pts)
+  const volScore = Math.min(8, Math.max(0, (volMult - 1) * 4));
+  const mtfScore = mtfAlignedBonus ? 7 : 3;
+  confidence += volScore + mtfScore;
 
   confidence = Math.min(100, confidence);
 
@@ -594,20 +554,27 @@ export function evaluateFundingSqueeze(
       ? ` | settle=${Math.round(minutesToSettlement)}m`
       : '';
 
+  const normalizedSymbol = normalizeSymbol(symbol);
+  const strategyId = 'funding-squeeze-v1';
+  const timeframe = '15m';
+  const intervalMs = getTimeframeIntervalMs(timeframe);
+  const barCloseTime = getBarCloseTime(lastBar.time, intervalMs);
+
   const signal: Signal = {
-    id: `${symbol}-funding-${Date.now()}`,
-    symbol,
+    id: buildDeterministicSignalId(normalizedSymbol, strategyId, timeframe, barCloseTime),
+    symbol: normalizedSymbol,
     type: squeezeSide,
     strategy_name: 'Alpha Radar Funding Squeeze',
     phase: 'scanner',
     score: Math.round(confidence),
     positionSize: 0,
     price: lastClose,
-    timestamp: Date.now(),
-    vci: volMult,
+    timestamp: barCloseTime,
+    signal_timeframe: timeframe,
+    signal_bar_close_time: barCloseTime,
+    signal_reference_price: lastClose,
+    vol_mult: volMult,
     indicators: {
-      rsi,
-      stoch_rsi: 0,
       bb_pos: 0.5,
       vwap_dist: ((lastClose - vwap) / vwap) * 100,
       vol_mult: volMult,
@@ -633,9 +600,9 @@ export function evaluateFundingSqueeze(
       highestPriceSinceEntry: lastClose,
       lowestPriceSinceEntry: lastClose,
     },
-    strategy: 'funding-squeeze-v1',
+    strategy: strategyId,
     entryQuality: Math.round(confidence),
-    reason: `Funding Squeeze (${config.label}) ${squeezeSide} | rate=${(fundingRate * 100).toFixed(4)}%${basisText}${oiText}${settleText} | RSI=${rsi.toFixed(1)} | RVOL=${volMult.toFixed(2)}x | SL=-${riskLevels.risk_pct.toFixed(2)}% | R:R=${riskLevels.rr1}R/${riskLevels.rr2}R | conf=${Math.round(confidence)}%`,
+    reason: `Funding Squeeze (${config.label}) ${squeezeSide} | rate=${(fundingRate * 100).toFixed(4)}%${basisText}${oiText}${settleText} | RVOL=${volMult.toFixed(2)}x | SL=-${riskLevels.risk_pct.toFixed(2)}% | R:R=${riskLevels.rr1}R/${riskLevels.rr2}R | conf=${Math.round(confidence)}%`,
     risk_ok: true,
   };
 

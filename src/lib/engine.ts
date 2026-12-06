@@ -369,13 +369,13 @@ export function evaluateSymbol(
   const bbRange = lastUpper - lastLower;
   const bbPos = bbRange !== 0 ? (lastClose - lastLower) / bbRange : 0.5;
 
-  const multiplier = type === 'SHORT' ? -1 : 1;
+  const direction = type === 'SHORT' ? -1 : 1;
   const riskAmount = CONFIG.ATR_MULT_SL * atr;
   
-  const stopLoss = lastClose + (multiplier * riskAmount);
-  const tp1 = lastClose + (multiplier * riskAmount * CONFIG.ATR_MULT_TP1 / 2.0);
-  const tp2 = lastClose + (multiplier * riskAmount * CONFIG.ATR_MULT_TP2 / 2.0);
-  const tp3 = lastClose + (multiplier * riskAmount * CONFIG.ATR_MULT_TP3 / 2.0);
+  const stopLoss = lastClose - direction * riskAmount;
+  const tp1 = lastClose + direction * riskAmount * (CONFIG.ATR_MULT_TP1 / 2.0);
+  const tp2 = lastClose + direction * riskAmount * (CONFIG.ATR_MULT_TP2 / 2.0);
+  const tp3 = lastClose + direction * riskAmount * (CONFIG.ATR_MULT_TP3 / 2.0);
 
   // Adaptive Positioning
   let positionSize = 0.5;

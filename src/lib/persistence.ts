@@ -1,14 +1,137 @@
-import { count, desc, eq, gte, isNotNull, lt, and, notInArray } from 'drizzle-orm';
+import crypto from 'node:crypto';
+import { count, desc, eq, gte, isNotNull, lt, and, notInArray, sql } from 'drizzle-orm';
 import { Signal } from '../types';
-import { db } from '../db/index.ts';
+import { db, createPool } from '../db/index.ts';
 import {
   activeSignals,
   cache,
+  rejectedSignals,
   scanCycles,
   scannerResults,
   signals as signalsTable,
   stats,
+  suppressedSignals,
 } from '../db/schema.ts';
+import {
+  PHASE1_CONFIG,
+  PortfolioRiskConfig,
+} from '../config/phase1';
+import {
+  evaluateSymbolTradeEligibility,
+  isStopLossClosure,
+  STOP_OUT_COOLDOWN_MS,
+} from './paper';
+import {
+  evaluatePortfolioAdmission,
+  PortfolioAdmissionSnapshot,
+} from './risk/risk_manager';
+import { normalizeStrategyId, normalizeSymbol } from './signal_id';
+
+export interface Phase1DbCapabilities {
+  checkedAt: number;
+  activeHasPhase1Cols: boolean;
+  signalsHasPhase1Cols: boolean;
+  signalsHasCostSourceCol: boolean;
+  hasRejectedSignalsTable: boolean;
+  hasSuppressedSignalsTable: boolean;
+}
+
+let cachedCapabilities: Phase1DbCapabilities | null = null;
+const CAPABILITY_CACHE_TTL_MS = 5 * 60_000;
+
+export function resetPhase1DbCapabilityCache(): void {
+  cachedCapabilities = null;
+}
+
+export async function detectPhase1DbCapabilities(): Promise<Phase1DbCapabilities> {
+  if (cachedCapabilities && Date.now() - cachedCapabilities.checkedAt < CAPABILITY_CACHE_TTL_MS) {
+    return cachedCapabilities;
+  }
+
+  try {
+    const pool = createPool();
+    const [colRes, tblRes] = await Promise.all([
+      pool.query<{ table_name: string; column_name: string }>(
+        `SELECT table_name, column_name
+         FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND (
+             (table_name = 'active_signals' AND column_name IN ('status', 'entry_price', 'open_positions_at_entry'))
+             OR (table_name = 'signals' AND column_name IN ('gross_pnl_pct', 'final_pnl_net_pct', 'stop_slippage_pct', 'cost_accounting_source'))
+           )`
+      ),
+      pool.query<{ rej: string | null; sup: string | null }>(
+        `SELECT
+           to_regclass('public.rejected_signals')::text AS rej,
+           to_regclass('public.suppressed_signals')::text AS sup`
+      ),
+    ]);
+
+    const activeCols = new Set(
+      colRes.rows.filter((r) => r.table_name === 'active_signals').map((r) => r.column_name)
+    );
+    const sigCols = new Set(
+      colRes.rows.filter((r) => r.table_name === 'signals').map((r) => r.column_name)
+    );
+    const tblRow = tblRes.rows[0];
+
+    cachedCapabilities = {
+      checkedAt: Date.now(),
+      activeHasPhase1Cols:
+        activeCols.has('status') &&
+        activeCols.has('entry_price') &&
+        activeCols.has('open_positions_at_entry'),
+      signalsHasPhase1Cols:
+        sigCols.has('gross_pnl_pct') &&
+        sigCols.has('final_pnl_net_pct') &&
+        sigCols.has('stop_slippage_pct'),
+      signalsHasCostSourceCol: sigCols.has('cost_accounting_source'),
+      hasRejectedSignalsTable: Boolean(tblRow?.rej),
+      hasSuppressedSignalsTable: Boolean(tblRow?.sup),
+    };
+  } catch {
+    cachedCapabilities = {
+      checkedAt: Date.now(),
+      activeHasPhase1Cols: false,
+      signalsHasPhase1Cols: false,
+      signalsHasCostSourceCol: false,
+      hasRejectedSignalsTable: false,
+      hasSuppressedSignalsTable: false,
+    };
+  }
+  return cachedCapabilities;
+}
+
+export function isPgUniqueViolation(error: any): boolean {
+  if (!error) return false;
+  if (error.code === '23505') return true;
+  if (error.cause && error.cause.code === '23505') return true;
+  return false;
+}
+
+async function withDbRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (error: any) {
+      if (isPgUniqueViolation(error)) {
+        throw error;
+      }
+      attempt++;
+      if (attempt > retries) {
+        throw error;
+      }
+      try {
+        const pool = createPool();
+        await pool.query('SELECT 1').catch(() => {});
+      } catch {
+        // ignore
+      }
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+    }
+  }
+}
 
 let lastActiveSave = 0;
 const SIGNAL_SAVE_COOLDOWN = 60 * 1000;
@@ -17,7 +140,12 @@ let cachedActiveSignals: Signal[] = [];
 let cachedHistory: Signal[] = [];
 let lastHistoryFetch = 0;
 let lastHistoryLimit = 0;
-const HISTORY_CACHE_TTL = 60 * 1000;
+const HISTORY_CACHE_TTL = 15 * 1000;
+
+const RECENT_REJECTION_CACHE_MAX = 5000;
+const seenRejectionIds = new Set<string>();
+const fallbackRejectionBuffer: RejectedSignalInput[] = [];
+const fallbackSuppressedBuffer: SuppressedSignalInput[] = [];
 
 function safeParseSignal(raw: string): Signal | null {
   try {
@@ -37,31 +165,62 @@ export async function saveActiveSignals(signalsList: Signal[], force: boolean = 
   }
 
   try {
-    if (signalsList.length === 0) {
-      await db.delete(activeSignals);
-    } else {
-      const keepIds = signalsList.map((s) => s.id);
-      await db.delete(activeSignals).where(notInArray(activeSignals.id, keepIds));
+    const caps = await detectPhase1DbCapabilities();
+    await withDbRetry(async () => {
+      if (signalsList.length === 0) {
+        await db.delete(activeSignals);
+      } else {
+        const keepIds = signalsList.map((s) => s.id);
+        await db.delete(activeSignals).where(notInArray(activeSignals.id, keepIds));
 
-      for (const sig of signalsList) {
-        await db
-          .insert(activeSignals)
-          .values({
-            id: sig.id,
-            symbol: sig.symbol,
-            metrics: JSON.stringify(sig),
-            timestamp: sig.timestamp,
-          })
-          .onConflictDoUpdate({
-            target: activeSignals.id,
-            set: {
-              symbol: sig.symbol,
-              metrics: JSON.stringify(sig),
-              timestamp: sig.timestamp,
-            },
-          });
+        for (const sig of signalsList) {
+          if (caps.activeHasPhase1Cols) {
+            await db
+              .insert(activeSignals)
+              .values({
+                id: sig.id,
+                symbol: sig.symbol,
+                metrics: JSON.stringify(sig),
+                timestamp: sig.timestamp,
+                status: 'OPEN',
+                strategy: sig.strategy ?? null,
+                side: sig.type ?? null,
+                barCloseTime: sig.signal_bar_close_time ?? null,
+                engineVersion: sig.engine_version ?? null,
+                configHash: sig.config_hash ?? null,
+                signalReferencePrice: sig.signal_reference_price ?? null,
+                entryPrice: sig.entry_price ?? sig.price ?? null,
+                entrySlippagePct: sig.entry_slippage_pct ?? null,
+                estimatedExecutionSlippagePct: sig.estimated_execution_slippage_pct ?? null,
+                openPositionsAtEntry: sig.open_positions_at_entry ?? null,
+                sameDirectionOpenAtEntry: sig.same_direction_open_at_entry ?? null,
+                strategyOpenAtEntry: sig.strategy_open_at_entry ?? null,
+                scoreSizeMultiplier: sig.score_size_multiplier ?? null,
+                positionSizeMode: sig.position_size_mode ?? null,
+                liquidityTier: sig.liquidity_tier ?? null,
+                volMult: sig.vol_mult ?? sig.indicators?.vol_mult ?? null,
+              })
+              .onConflictDoUpdate({
+                target: activeSignals.id,
+                set: {
+                  symbol: sig.symbol,
+                  metrics: JSON.stringify(sig),
+                  timestamp: sig.timestamp,
+                },
+              });
+          } else {
+            await db.execute(
+              sql`INSERT INTO active_signals (id, symbol, metrics, timestamp)
+                  VALUES (${sig.id}, ${sig.symbol}, ${JSON.stringify(sig)}, ${sig.timestamp})
+                  ON CONFLICT (id) DO UPDATE SET
+                    symbol = EXCLUDED.symbol,
+                    metrics = EXCLUDED.metrics,
+                    timestamp = EXCLUDED.timestamp`
+            );
+          }
+        }
       }
-    }
+    });
     lastActiveSave = now;
   } catch (error: any) {
     console.error('Failed to persist active signals:', error);
@@ -71,7 +230,9 @@ export async function saveActiveSignals(signalsList: Signal[], force: boolean = 
 
 export async function removeActiveSignal(id: string) {
   try {
-    await db.delete(activeSignals).where(eq(activeSignals.id, id));
+    await withDbRetry(async () => {
+      await db.delete(activeSignals).where(eq(activeSignals.id, id));
+    });
     cachedActiveSignals = cachedActiveSignals.filter((s) => s.id !== id);
   } catch (error: any) {
     console.error('Failed to remove active signal:', error);
@@ -81,9 +242,11 @@ export async function removeActiveSignal(id: string) {
 
 export async function getActiveSignals(): Promise<Signal[]> {
   try {
-    const rows = await db
-      .select({ metrics: activeSignals.metrics })
-      .from(activeSignals);
+    const rows = await withDbRetry(async () => {
+      return await db
+        .select({ metrics: activeSignals.metrics })
+        .from(activeSignals);
+    });
     const parsed = rows
       .map((r) => safeParseSignal(r.metrics))
       .filter((s): s is Signal => s !== null);
@@ -92,6 +255,340 @@ export async function getActiveSignals(): Promise<Signal[]> {
   } catch (error: any) {
     console.error('Failed to query active signals:', error);
     return cachedActiveSignals;
+  }
+}
+
+export interface AtomicAdmissionResult {
+  admitted: boolean;
+  reason?:
+    | 'MAX_OPEN_PER_SYMBOL'
+    | 'STOP_OUT_COOLDOWN'
+    | 'MAX_OPEN_POSITIONS'
+    | 'MAX_SAME_DIRECTION'
+    | 'MAX_PER_STRATEGY'
+    | 'DUPLICATE_OPEN_SYMBOL'
+    | 'DUPLICATE_SIGNAL_ID';
+  detail?: string;
+  trade?: Signal;
+  snapshot?: PortfolioAdmissionSnapshot;
+  openTradesAfter?: Signal[];
+}
+
+export interface AdmissionTransactionDriver {
+  acquireLock: (lockKey: string) => Promise<void>;
+  getOpenSignals: () => Promise<Signal[]>;
+  getRecentClosedSignals: (sinceTs: number) => Promise<Signal[]>;
+  insertActiveSignal: (trade: Signal) => Promise<void>;
+}
+
+export async function runAtomicAdmissionWithDriver(
+  driver: AdmissionTransactionDriver,
+  buildTrade: (snapshot: PortfolioAdmissionSnapshot) => Signal,
+  candidate: Signal,
+  options?: {
+    now?: number;
+    cooldownMs?: number;
+    portfolioLimits?: PortfolioRiskConfig;
+  }
+): Promise<AtomicAdmissionResult> {
+  const now = options?.now ?? Date.now();
+  const cooldownMs = options?.cooldownMs ?? STOP_OUT_COOLDOWN_MS;
+  const portfolioLimits = options?.portfolioLimits ?? PHASE1_CONFIG.portfolioRisk;
+  const normSym = normalizeSymbol(candidate.symbol);
+
+  await driver.acquireLock(`paper_admission_${normSym}`);
+  const openTrades = await driver.getOpenSignals();
+
+  if (openTrades.some((t) => t.id === candidate.id || t.id === `${candidate.id}-paper` || t.sourceSignalId === candidate.id)) {
+    return {
+      admitted: false,
+      reason: 'DUPLICATE_SIGNAL_ID',
+      detail: `${normSym}: signal ${candidate.id} is already open`,
+      openTradesAfter: openTrades,
+    };
+  }
+
+  const recentClosed = await driver.getRecentClosedSignals(now - cooldownMs);
+  const symbolElig = evaluateSymbolTradeEligibility(
+    normSym,
+    openTrades,
+    recentClosed,
+    new Map(),
+    now,
+    cooldownMs
+  );
+  if (!symbolElig.allowed) {
+    const mappedReason =
+      symbolElig.reason === 'STOP_OUT_COOLDOWN'
+        ? 'STOP_OUT_COOLDOWN'
+        : 'MAX_OPEN_PER_SYMBOL';
+    return {
+      admitted: false,
+      reason: mappedReason,
+      detail:
+        mappedReason === 'STOP_OUT_COOLDOWN'
+          ? `${normSym}: in ${Math.round(cooldownMs / 60_000)}m stop-out cooldown`
+          : `${normSym}: already has an open paper position`,
+      openTradesAfter: openTrades,
+    };
+  }
+
+  const portfolioCheck = evaluatePortfolioAdmission(openTrades, candidate, portfolioLimits);
+  if (!portfolioCheck.allowed) {
+    return {
+      admitted: false,
+      reason: portfolioCheck.reason,
+      detail: portfolioCheck.detail,
+      snapshot: portfolioCheck.snapshot,
+      openTradesAfter: openTrades,
+    };
+  }
+
+  const preparedTrade = buildTrade(portfolioCheck.snapshot);
+  preparedTrade.open_positions_at_entry = portfolioCheck.snapshot.open_positions_at_entry;
+  preparedTrade.same_direction_open_at_entry = portfolioCheck.snapshot.same_direction_open_at_entry;
+  preparedTrade.strategy_open_at_entry = portfolioCheck.snapshot.strategy_open_at_entry;
+
+  try {
+    await driver.insertActiveSignal(preparedTrade);
+  } catch (err: any) {
+    if (isPgUniqueViolation(err)) {
+      return {
+        admitted: false,
+        reason: 'DUPLICATE_OPEN_SYMBOL',
+        detail: `${normSym}: concurrent insert blocked by unique constraint (23505)`,
+        snapshot: portfolioCheck.snapshot,
+        openTradesAfter: openTrades,
+      };
+    }
+    throw err;
+  }
+
+  return {
+    admitted: true,
+    trade: preparedTrade,
+    snapshot: portfolioCheck.snapshot,
+    openTradesAfter: [...openTrades, preparedTrade],
+  };
+}
+
+export async function admitPaperTradeAtomically(
+  candidate: Signal,
+  buildTrade: (snapshot: PortfolioAdmissionSnapshot) => Signal,
+  options?: {
+    now?: number;
+    cooldownMs?: number;
+    portfolioLimits?: PortfolioRiskConfig;
+  }
+): Promise<AtomicAdmissionResult> {
+  const now = options?.now ?? Date.now();
+  const cooldownMs = options?.cooldownMs ?? STOP_OUT_COOLDOWN_MS;
+  const caps = await detectPhase1DbCapabilities();
+
+  try {
+    const result = await withDbRetry(async () =>
+      db.transaction(async (tx) => {
+        const driver: AdmissionTransactionDriver = {
+          acquireLock: async () => {
+            await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('alpha_radar_paper_admission'))`);
+          },
+          getOpenSignals: async () => {
+            const rows = await tx
+              .select({ metrics: activeSignals.metrics })
+              .from(activeSignals);
+            return rows
+              .map((r) => safeParseSignal(r.metrics))
+              .filter((s): s is Signal => s !== null);
+          },
+          getRecentClosedSignals: async (sinceTs: number) => {
+            const lookbackWindow = sinceTs - 48 * 60 * 60 * 1000;
+            const rows = await tx
+              .select({ metrics: signalsTable.metrics })
+              .from(signalsTable)
+              .where(gte(signalsTable.timestamp, lookbackWindow))
+              .orderBy(desc(signalsTable.timestamp))
+              .limit(400);
+            return rows
+              .map((r) => safeParseSignal(r.metrics))
+              .filter((s): s is Signal => s !== null)
+              .filter((s) => (s.closed_at ?? s.timestamp ?? 0) >= sinceTs);
+          },
+          insertActiveSignal: async (trade: Signal) => {
+            if (caps.activeHasPhase1Cols) {
+              await tx.insert(activeSignals).values({
+                id: trade.id,
+                symbol: trade.symbol,
+                metrics: JSON.stringify(trade),
+                timestamp: trade.timestamp,
+                status: 'OPEN',
+                strategy: trade.strategy ?? null,
+                side: trade.type ?? null,
+                barCloseTime: trade.signal_bar_close_time ?? null,
+                engineVersion: trade.engine_version ?? null,
+                configHash: trade.config_hash ?? null,
+                signalReferencePrice: trade.signal_reference_price ?? null,
+                entryPrice: trade.entry_price ?? trade.price ?? null,
+                entrySlippagePct: trade.entry_slippage_pct ?? null,
+                estimatedExecutionSlippagePct: trade.estimated_execution_slippage_pct ?? null,
+                openPositionsAtEntry: trade.open_positions_at_entry ?? null,
+                sameDirectionOpenAtEntry: trade.same_direction_open_at_entry ?? null,
+                strategyOpenAtEntry: trade.strategy_open_at_entry ?? null,
+                scoreSizeMultiplier: trade.score_size_multiplier ?? null,
+                positionSizeMode: trade.position_size_mode ?? null,
+                liquidityTier: trade.liquidity_tier ?? null,
+                volMult: trade.vol_mult ?? trade.indicators?.vol_mult ?? null,
+              });
+            } else {
+              await tx.execute(
+                sql`INSERT INTO active_signals (id, symbol, metrics, timestamp)
+                    VALUES (${trade.id}, ${trade.symbol}, ${JSON.stringify(trade)}, ${trade.timestamp})`
+              );
+            }
+          },
+        };
+
+        return runAtomicAdmissionWithDriver(driver, buildTrade, candidate, {
+          now,
+          cooldownMs,
+          portfolioLimits: options?.portfolioLimits,
+        });
+      })
+    );
+
+    if (result.admitted && result.openTradesAfter) {
+      cachedActiveSignals = [...result.openTradesAfter];
+    }
+    return result;
+  } catch (err: any) {
+    if (isPgUniqueViolation(err)) {
+      return {
+        admitted: false,
+        reason: 'DUPLICATE_OPEN_SYMBOL',
+        detail: `${candidate.symbol}: duplicate open position prevented by database constraint`,
+      };
+    }
+    throw err;
+  }
+}
+
+export interface RejectedSignalInput {
+  ts?: number;
+  symbol: string;
+  strategy: string;
+  side: string;
+  score?: number | null;
+  reason: string;
+  barCloseTime?: number | null;
+  configHash?: string | null;
+  details?: Record<string, unknown> | string;
+}
+
+export function buildRejectionDedupId(input: RejectedSignalInput): string {
+  const sym = normalizeSymbol(input.symbol);
+  const strat = normalizeStrategyId(input.strategy || 'default');
+  const side = String(input.side || 'UNKNOWN').toUpperCase();
+  const bucket = input.barCloseTime ?? Math.floor((input.ts ?? Date.now()) / (15 * 60_000)) * (15 * 60_000);
+  const reason = String(input.reason || 'UNKNOWN').toUpperCase();
+  const rawKey = `${sym}|${strat}|${side}|${bucket}|${reason}`;
+  return crypto.createHash('sha256').update(rawKey).digest('hex').slice(0, 24);
+}
+
+export async function recordRejectedSignal(input: RejectedSignalInput): Promise<boolean> {
+  const ts = input.ts ?? Date.now();
+  const id = buildRejectionDedupId({ ...input, ts });
+  if (seenRejectionIds.has(id)) {
+    return false;
+  }
+  seenRejectionIds.add(id);
+  if (seenRejectionIds.size > RECENT_REJECTION_CACHE_MAX) {
+    const first = seenRejectionIds.values().next().value;
+    if (first) seenRejectionIds.delete(first);
+  }
+
+  const caps = await detectPhase1DbCapabilities();
+  const detailsText =
+    typeof input.details === 'string'
+      ? input.details
+      : input.details
+        ? JSON.stringify(input.details)
+        : null;
+
+  if (!caps.hasRejectedSignalsTable) {
+    fallbackRejectionBuffer.push(input);
+    if (fallbackRejectionBuffer.length > 500) fallbackRejectionBuffer.shift();
+    return true;
+  }
+
+  try {
+    await db
+      .insert(rejectedSignals)
+      .values({
+        id,
+        ts,
+        symbol: normalizeSymbol(input.symbol),
+        strategy: normalizeStrategyId(input.strategy || 'default'),
+        side: String(input.side || 'UNKNOWN').toUpperCase(),
+        score: input.score ?? null,
+        reason: input.reason,
+        barCloseTime: input.barCloseTime ?? null,
+        configHash: input.configHash ?? null,
+        details: detailsText,
+      })
+      .onConflictDoNothing({ target: rejectedSignals.id });
+    return true;
+  } catch (error: any) {
+    console.warn('[PERSISTENCE] Could not persist rejected signal:', error?.message || error);
+    return false;
+  }
+}
+
+export interface SuppressedSignalInput {
+  ts?: number;
+  signal: Signal;
+  winningStrategy: string;
+  winningScore: number;
+  reason?: string;
+  configHash?: string;
+}
+
+export async function recordSuppressedSignal(input: SuppressedSignalInput): Promise<boolean> {
+  const ts = input.ts ?? Date.now();
+  const sig = input.signal;
+  const barCloseTime = sig.signal_bar_close_time ?? sig.timestamp ?? ts;
+  const id = sig.id;
+  const reason =
+    input.reason ||
+    `SUPPRESSED_BY_HIGHER_SCORE_SIGNAL (${input.winningStrategy} score=${input.winningScore} >= ${sig.score})`;
+
+  const caps = await detectPhase1DbCapabilities();
+  if (!caps.hasSuppressedSignalsTable) {
+    fallbackSuppressedBuffer.push(input);
+    if (fallbackSuppressedBuffer.length > 500) fallbackSuppressedBuffer.shift();
+    return true;
+  }
+
+  try {
+    await db
+      .insert(suppressedSignals)
+      .values({
+        id,
+        ts,
+        symbol: normalizeSymbol(sig.symbol),
+        strategy: normalizeStrategyId(sig.strategy || sig.strategy_name || 'default'),
+        side: sig.type,
+        score: sig.score,
+        winningStrategy: normalizeStrategyId(input.winningStrategy),
+        winningScore: input.winningScore,
+        reason,
+        barCloseTime,
+        configHash: input.configHash ?? sig.config_hash ?? null,
+        signalJson: JSON.stringify(sig),
+      })
+      .onConflictDoNothing({ target: suppressedSignals.id });
+    return true;
+  } catch (error: any) {
+    console.warn('[PERSISTENCE] Could not persist suppressed signal:', error?.message || error);
+    return false;
   }
 }
 
@@ -105,12 +602,12 @@ export interface OutcomeMetadata {
   closedAt?: number;
 }
 
-export async function logSignalOutcome(
+export function buildClosedSignalPayload(
   signal: Signal,
   outcome: 'TP' | 'SL' | 'EXPIRED' | 'MANUAL',
   finalPnl: number,
   meta?: OutcomeMetadata
-): Promise<Signal> {
+): Signal {
   const closedAt = meta?.closedAt ?? signal.closed_at ?? Date.now();
   const openedAt = signal.opened_at ?? signal.timestamp ?? closedAt;
   const durationMins = Math.max(0, Math.round((closedAt - openedAt) / 60000));
@@ -119,12 +616,13 @@ export async function logSignalOutcome(
   const peakPnl = meta?.peakPnl ?? signal.peak_pnl ?? Math.max(0, finalPnl);
   const maxDrawdownPnl = meta?.maxDrawdownPnl ?? signal.max_drawdown_pnl ?? Math.min(0, finalPnl);
 
-  const signalData: Signal = {
+  return {
     ...signal,
     mode: signal.mode || 'PAPER',
     opened_at: openedAt,
     outcome,
     final_pnl: finalPnl,
+    gross_pnl_pct: signal.gross_pnl_pct ?? finalPnl,
     exit_price: exitPrice,
     exit_reason: exitReason,
     peak_pnl: peakPnl,
@@ -140,32 +638,194 @@ export async function logSignalOutcome(
       closed_at: closedAt,
     },
   };
+}
+
+export interface ClosureTransactionDriver {
+  claimAndDeleteActiveSignal: (id: string) => Promise<boolean>;
+  insertClosedSignalIfAbsent: (closedSignal: Signal) => Promise<void>;
+}
+
+export async function runAtomicClosureWithDriver(
+  driver: ClosureTransactionDriver,
+  signal: Signal,
+  outcome: 'TP' | 'SL' | 'EXPIRED' | 'MANUAL',
+  finalPnl: number,
+  meta?: OutcomeMetadata
+): Promise<{ closed: boolean; alreadyClosed: boolean; signal: Signal | null }> {
+  const claimed = await driver.claimAndDeleteActiveSignal(signal.id);
+  if (!claimed) {
+    return { closed: false, alreadyClosed: true, signal: null };
+  }
+  const signalData = buildClosedSignalPayload(signal, outcome, finalPnl, meta);
+  await driver.insertClosedSignalIfAbsent(signalData);
+  return { closed: true, alreadyClosed: false, signal: signalData };
+}
+
+export async function closePaperTradeAtomically(
+  signal: Signal,
+  outcome: 'TP' | 'SL' | 'EXPIRED' | 'MANUAL',
+  finalPnl: number,
+  meta?: OutcomeMetadata
+): Promise<{ closed: boolean; alreadyClosed: boolean; signal: Signal | null }> {
+  const caps = await detectPhase1DbCapabilities();
+
+  const res = await withDbRetry(async () =>
+    db.transaction(async (tx) => {
+      const driver: ClosureTransactionDriver = {
+        claimAndDeleteActiveSignal: async (id: string) => {
+          const deleted = await tx
+            .delete(activeSignals)
+            .where(eq(activeSignals.id, id))
+            .returning({ id: activeSignals.id });
+          return deleted.length > 0;
+        },
+        insertClosedSignalIfAbsent: async (s: Signal) => {
+          if (caps.signalsHasPhase1Cols) {
+            await tx
+              .insert(signalsTable)
+              .values({
+                id: s.id,
+                symbol: s.symbol,
+                timestamp: s.timestamp,
+                metrics: JSON.stringify(s),
+                outcome: s.outcome ?? outcome,
+                finalPnl: s.final_pnl ?? finalPnl,
+                strategy: s.strategy ?? null,
+                side: s.type ?? null,
+                barCloseTime: s.signal_bar_close_time ?? null,
+                signalTimeframe: s.signal_timeframe ?? null,
+                engineVersion: s.engine_version ?? null,
+                configHash: s.config_hash ?? null,
+                volMult: s.vol_mult ?? s.indicators?.vol_mult ?? null,
+                openPositionsAtEntry: s.open_positions_at_entry ?? null,
+                sameDirectionOpenAtEntry: s.same_direction_open_at_entry ?? null,
+                strategyOpenAtEntry: s.strategy_open_at_entry ?? null,
+                signalReferencePrice: s.signal_reference_price ?? null,
+                entryPrice: s.entry_price ?? s.price ?? null,
+                entrySlippagePct: s.entry_slippage_pct ?? null,
+                estimatedExecutionSlippagePct: s.estimated_execution_slippage_pct ?? null,
+                stopSlippagePct: s.stop_slippage_pct ?? null,
+                liquidityTier: s.liquidity_tier ?? null,
+                scoreSizeMultiplier: s.score_size_multiplier ?? null,
+                positionSizeMode: s.position_size_mode ?? null,
+                initialQty: s.initial_qty ?? null,
+                remainingQty: s.remaining_qty ?? null,
+                notionalUsd: s.notional_usd ?? null,
+                grossPnlPct: s.gross_pnl_pct ?? null,
+                feesPct: s.fees_pct ?? null,
+                slippagePct: s.slippage_pct ?? null,
+                fundingPct: s.funding_pct ?? null,
+                finalPnlNetPct: s.final_pnl_net_pct ?? null,
+                fundingAccountingStatus: s.funding_accounting_status ?? null,
+                ...(caps.signalsHasCostSourceCol
+                  ? { costAccountingSource: s.cost_accounting_source ?? null }
+                  : {}),
+              })
+              .onConflictDoNothing({ target: signalsTable.id });
+          } else {
+            await tx.execute(
+              sql`INSERT INTO signals (id, symbol, timestamp, metrics, outcome, final_pnl)
+                  VALUES (${s.id}, ${s.symbol}, ${s.timestamp}, ${JSON.stringify(s)}, ${s.outcome ?? outcome}, ${s.final_pnl ?? finalPnl})
+                  ON CONFLICT (id) DO NOTHING`
+            );
+          }
+        },
+      };
+
+      return runAtomicClosureWithDriver(driver, signal, outcome, finalPnl, meta);
+    })
+  );
+
+  if (res.closed && res.signal) {
+    cachedActiveSignals = cachedActiveSignals.filter((s) => s.id !== signal.id);
+    lastHistoryFetch = 0;
+    lastHistoryLimit = 0;
+    console.log(
+      `[PERSISTENCE] Atomically closed ${signal.symbol} (${res.signal.id}): ${outcome}${meta?.exitReason ? ` (${meta.exitReason})` : ''} (gross=${finalPnl.toFixed(2)}%, net=${res.signal.final_pnl_net_pct !== null && res.signal.final_pnl_net_pct !== undefined ? `${res.signal.final_pnl_net_pct.toFixed(2)}%` : 'N/A'})`
+    );
+  }
+  return res;
+}
+
+export async function logSignalOutcome(
+  signal: Signal,
+  outcome: 'TP' | 'SL' | 'EXPIRED' | 'MANUAL',
+  finalPnl: number,
+  meta?: OutcomeMetadata
+): Promise<Signal> {
+  const signalData = buildClosedSignalPayload(signal, outcome, finalPnl, meta);
+  const caps = await detectPhase1DbCapabilities();
 
   console.log(
-    `[PERSISTENCE] Logged ${signal.symbol} outcome: ${outcome}${exitReason ? ` (${exitReason})` : ''} (${finalPnl.toFixed(2)}%, ${durationMins}m)`
+    `[PERSISTENCE] Logged ${signal.symbol} outcome: ${outcome}${signalData.exit_reason ? ` (${signalData.exit_reason})` : ''} (${finalPnl.toFixed(2)}%, ${signalData.duration_mins}m)`
   );
 
   try {
-    await db
-      .insert(signalsTable)
-      .values({
-        id: signal.id,
-        symbol: signal.symbol,
-        timestamp: signal.timestamp,
-        metrics: JSON.stringify(signalData),
-        outcome,
-        finalPnl,
-      })
-      .onConflictDoUpdate({
-        target: signalsTable.id,
-        set: {
-          symbol: signal.symbol,
-          timestamp: signal.timestamp,
-          metrics: JSON.stringify(signalData),
-          outcome,
-          finalPnl,
-        },
-      });
+    await withDbRetry(async () => {
+      if (caps.signalsHasPhase1Cols) {
+        await db
+          .insert(signalsTable)
+          .values({
+            id: signal.id,
+            symbol: signal.symbol,
+            timestamp: signal.timestamp,
+            metrics: JSON.stringify(signalData),
+            outcome,
+            finalPnl,
+            strategy: signalData.strategy ?? null,
+            side: signalData.type ?? null,
+            barCloseTime: signalData.signal_bar_close_time ?? null,
+            signalTimeframe: signalData.signal_timeframe ?? null,
+            engineVersion: signalData.engine_version ?? null,
+            configHash: signalData.config_hash ?? null,
+            volMult: signalData.vol_mult ?? signalData.indicators?.vol_mult ?? null,
+            openPositionsAtEntry: signalData.open_positions_at_entry ?? null,
+            sameDirectionOpenAtEntry: signalData.same_direction_open_at_entry ?? null,
+            strategyOpenAtEntry: signalData.strategy_open_at_entry ?? null,
+            signalReferencePrice: signalData.signal_reference_price ?? null,
+            entryPrice: signalData.entry_price ?? signalData.price ?? null,
+            entrySlippagePct: signalData.entry_slippage_pct ?? null,
+            estimatedExecutionSlippagePct: signalData.estimated_execution_slippage_pct ?? null,
+            stopSlippagePct: signalData.stop_slippage_pct ?? null,
+            liquidityTier: signalData.liquidity_tier ?? null,
+            scoreSizeMultiplier: signalData.score_size_multiplier ?? null,
+            positionSizeMode: signalData.position_size_mode ?? null,
+            initialQty: signalData.initial_qty ?? null,
+            remainingQty: signalData.remaining_qty ?? null,
+            notionalUsd: signalData.notional_usd ?? null,
+            grossPnlPct: signalData.gross_pnl_pct ?? null,
+            feesPct: signalData.fees_pct ?? null,
+            slippagePct: signalData.slippage_pct ?? null,
+            fundingPct: signalData.funding_pct ?? null,
+            finalPnlNetPct: signalData.final_pnl_net_pct ?? null,
+            fundingAccountingStatus: signalData.funding_accounting_status ?? null,
+            ...(caps.signalsHasCostSourceCol
+              ? { costAccountingSource: signalData.cost_accounting_source ?? null }
+              : {}),
+          })
+          .onConflictDoUpdate({
+            target: signalsTable.id,
+            set: {
+              symbol: signal.symbol,
+              timestamp: signal.timestamp,
+              metrics: JSON.stringify(signalData),
+              outcome,
+              finalPnl,
+            },
+          });
+      } else {
+        await db.execute(
+          sql`INSERT INTO signals (id, symbol, timestamp, metrics, outcome, final_pnl)
+              VALUES (${signal.id}, ${signal.symbol}, ${signal.timestamp}, ${JSON.stringify(signalData)}, ${outcome}, ${finalPnl})
+              ON CONFLICT (id) DO UPDATE SET
+                symbol = EXCLUDED.symbol,
+                timestamp = EXCLUDED.timestamp,
+                metrics = EXCLUDED.metrics,
+                outcome = EXCLUDED.outcome,
+                final_pnl = EXCLUDED.final_pnl`
+        );
+      }
+    });
     await removeActiveSignal(signal.id);
     lastHistoryFetch = 0;
     lastHistoryLimit = 0;
@@ -187,18 +847,20 @@ export async function getSignalHistory(limitVal: number = 50, offset: number = 0
   }
 
   try {
-    const rows = await db
-      .select({ metrics: signalsTable.metrics })
-      .from(signalsTable)
-      .orderBy(desc(signalsTable.timestamp))
-      .limit(limitVal)
-      .offset(offset);
+    const rows = await withDbRetry(async () =>
+      db
+        .select({ metrics: signalsTable.metrics })
+        .from(signalsTable)
+        .orderBy(desc(signalsTable.timestamp))
+        .limit(limitVal)
+        .offset(offset)
+    );
 
     const parsed = rows
       .map((r) => safeParseSignal(r.metrics))
       .filter((s): s is Signal => s !== null);
 
-    if (offset === 0) {
+    if (offset === 0 && (limitVal >= lastHistoryLimit || Date.now() - lastHistoryFetch >= HISTORY_CACHE_TTL)) {
       cachedHistory = [...parsed];
       lastHistoryFetch = Date.now();
       lastHistoryLimit = limitVal;
@@ -211,9 +873,15 @@ export async function getSignalHistory(limitVal: number = 50, offset: number = 0
   }
 }
 
+export async function getAllSignalHistory(): Promise<Signal[]> {
+  return getSignalHistory(10000, 0);
+}
+
 export async function getSignalHistoryCount(): Promise<number> {
   try {
-    const rows = await db.select({ value: count() }).from(signalsTable);
+    const rows = await withDbRetry(async () =>
+      db.select({ value: count() }).from(signalsTable)
+    );
     return Number(rows[0]?.value ?? 0);
   } catch (error: any) {
     console.error('Failed to query history count:', error);
@@ -221,19 +889,25 @@ export async function getSignalHistoryCount(): Promise<number> {
   }
 }
 
-export async function getRecentClosedSignals(sinceTimestamp: number): Promise<Signal[]> {
+export async function getRecentClosedSignals(sinceClosedTimestamp: number): Promise<Signal[]> {
+  // Look back further on entry timestamp because a multi-hour trade can close inside the cooldown window.
+  const entryLookback = sinceClosedTimestamp - 48 * 60 * 60 * 1000;
   try {
-    const rows = await db
-      .select({ metrics: signalsTable.metrics })
-      .from(signalsTable)
-      .where(gte(signalsTable.timestamp, sinceTimestamp))
-      .orderBy(desc(signalsTable.timestamp));
+    const rows = await withDbRetry(async () =>
+      db
+        .select({ metrics: signalsTable.metrics })
+        .from(signalsTable)
+        .where(gte(signalsTable.timestamp, entryLookback))
+        .orderBy(desc(signalsTable.timestamp))
+        .limit(500)
+    );
     return rows
       .map((r) => safeParseSignal(r.metrics))
-      .filter((s): s is Signal => s !== null);
+      .filter((s): s is Signal => s !== null)
+      .filter((s) => (s.closed_at ?? s.timestamp ?? 0) >= sinceClosedTimestamp);
   } catch (error: any) {
     console.error('Failed to query recent closed signals:', error);
-    return cachedHistory.filter((s) => (s.timestamp || 0) >= sinceTimestamp);
+    return cachedHistory.filter((s) => (s.closed_at ?? s.timestamp ?? 0) >= sinceClosedTimestamp);
   }
 }
 
@@ -382,48 +1056,38 @@ export async function saveScannerRun(
   summary: ScannerCycleSummary
 ): Promise<void> {
   try {
-    for (const record of records) {
-      const reasonText = record.reason.slice(0, 1000);
-      const signalJsonText = record.signal ? JSON.stringify(record.signal) : null;
-      await db
-        .insert(scannerResults)
-        .values({
-          symbol: record.symbol,
-          scannedAt: summary.finishedAt,
-          status: record.status,
-          score: record.score ?? null,
-          side: record.side ?? null,
-          reason: reasonText,
-          signalJson: signalJsonText,
-        })
-        .onConflictDoUpdate({
-          target: scannerResults.symbol,
-          set: {
+    await withDbRetry(async () => {
+      for (const record of records) {
+        const reasonText = record.reason.slice(0, 1000);
+        const signalJsonText = record.signal ? JSON.stringify(record.signal) : null;
+        await db
+          .insert(scannerResults)
+          .values({
+            symbol: record.symbol,
             scannedAt: summary.finishedAt,
             status: record.status,
             score: record.score ?? null,
             side: record.side ?? null,
             reason: reasonText,
             signalJson: signalJsonText,
-          },
-        });
-    }
+          })
+          .onConflictDoUpdate({
+            target: scannerResults.symbol,
+            set: {
+              scannedAt: summary.finishedAt,
+              status: record.status,
+              score: record.score ?? null,
+              side: record.side ?? null,
+              reason: reasonText,
+              signalJson: signalJsonText,
+            },
+          });
+      }
 
-    await db
-      .insert(scanCycles)
-      .values({
-        id: summary.id,
-        startedAt: summary.startedAt,
-        finishedAt: summary.finishedAt,
-        symbolsTotal: summary.symbolsTotal,
-        symbolsScanned: summary.symbolsScanned,
-        eligibleSymbols: summary.eligibleSymbols,
-        signalsFound: summary.signalsFound,
-        errors: summary.errors,
-      })
-      .onConflictDoUpdate({
-        target: scanCycles.id,
-        set: {
+      await db
+        .insert(scanCycles)
+        .values({
+          id: summary.id,
           startedAt: summary.startedAt,
           finishedAt: summary.finishedAt,
           symbolsTotal: summary.symbolsTotal,
@@ -431,12 +1095,24 @@ export async function saveScannerRun(
           eligibleSymbols: summary.eligibleSymbols,
           signalsFound: summary.signalsFound,
           errors: summary.errors,
-        },
-      });
+        })
+        .onConflictDoUpdate({
+          target: scanCycles.id,
+          set: {
+            startedAt: summary.startedAt,
+            finishedAt: summary.finishedAt,
+            symbolsTotal: summary.symbolsTotal,
+            symbolsScanned: summary.symbolsScanned,
+            eligibleSymbols: summary.eligibleSymbols,
+            signalsFound: summary.signalsFound,
+            errors: summary.errors,
+          },
+        });
 
-    await db
-      .delete(scanCycles)
-      .where(lt(scanCycles.finishedAt, summary.finishedAt - 30 * 24 * 60 * 60 * 1000));
+      await db
+        .delete(scanCycles)
+        .where(lt(scanCycles.finishedAt, summary.finishedAt - 30 * 24 * 60 * 60 * 1000));
+    });
   } catch (error: any) {
     console.error('Failed to persist scanner run:', error);
     throw new Error('Failed to save scanner run.', { cause: error });
@@ -445,15 +1121,18 @@ export async function saveScannerRun(
 
 export async function getLatestScannerSignals(limitVal = 100): Promise<Signal[]> {
   try {
-    const rows = await db
-      .select({ signalJson: scannerResults.signalJson })
-      .from(scannerResults)
-      .where(and(eq(scannerResults.status, 'SIGNAL'), isNotNull(scannerResults.signalJson)))
-      .orderBy(desc(scannerResults.scannedAt))
-      .limit(limitVal);
+    const rows = await withDbRetry(async () =>
+      db
+        .select({ signalJson: scannerResults.signalJson })
+        .from(scannerResults)
+        .where(and(eq(scannerResults.status, 'SIGNAL'), isNotNull(scannerResults.signalJson)))
+        .orderBy(desc(scannerResults.scannedAt))
+        .limit(limitVal)
+    );
     return rows
       .filter((row) => typeof row.signalJson === 'string')
-      .map((row) => JSON.parse(row.signalJson!) as Signal);
+      .map((row) => safeParseSignal(row.signalJson!))
+      .filter((s): s is Signal => s !== null);
   } catch (error: any) {
     console.error('Failed to query latest scanner signals:', error);
     return [];
@@ -462,11 +1141,13 @@ export async function getLatestScannerSignals(limitVal = 100): Promise<Signal[]>
 
 export async function getLatestScanCycle(): Promise<any | null> {
   try {
-    const rows = await db
-      .select()
-      .from(scanCycles)
-      .orderBy(desc(scanCycles.finishedAt))
-      .limit(1);
+    const rows = await withDbRetry(async () =>
+      db
+        .select()
+        .from(scanCycles)
+        .orderBy(desc(scanCycles.finishedAt))
+        .limit(1)
+    );
     return rows[0] ?? null;
   } catch (error: any) {
     console.error('Failed to query latest scan cycle:', error);
@@ -512,4 +1193,16 @@ export async function getFundingPreset(): Promise<string | null> {
     console.error('Failed to load funding preset:', error);
   }
   return null;
+}
+
+export function getInMemoryRejectionsSnapshot() {
+  return [...fallbackRejectionBuffer];
+}
+
+export function getInMemorySuppressedSnapshot() {
+  return [...fallbackSuppressedBuffer];
+}
+
+export function isStopOutEligibleForCooldown(signal: Signal): boolean {
+  return isStopLossClosure(signal);
 }

@@ -4,6 +4,69 @@
  */
 
 import { Signal } from '../../types';
+import { PHASE1_CONFIG, PortfolioRiskConfig } from '../../config/phase1';
+import { normalizeStrategyId } from '../signal_id';
+
+export type PortfolioAdmissionLimits = PortfolioRiskConfig;
+
+export interface PortfolioAdmissionSnapshot {
+  open_positions_at_entry: number;
+  same_direction_open_at_entry: number;
+  strategy_open_at_entry: number;
+}
+
+export interface PortfolioAdmissionResult {
+  allowed: boolean;
+  reason?: 'MAX_OPEN_POSITIONS' | 'MAX_SAME_DIRECTION' | 'MAX_PER_STRATEGY';
+  detail?: string;
+  snapshot: PortfolioAdmissionSnapshot;
+}
+
+export function evaluatePortfolioAdmission(
+  openTrades: Signal[],
+  candidate: Signal,
+  limits: PortfolioAdmissionLimits = PHASE1_CONFIG.portfolioRisk
+): PortfolioAdmissionResult {
+  const candidateStrat = normalizeStrategyId(candidate.strategy || candidate.strategy_name || 'default');
+  const openCount = openTrades.length;
+  const sameDirectionCount = openTrades.filter((t) => t.type === candidate.type).length;
+  const strategyCount = openTrades.filter(
+    (t) => normalizeStrategyId(t.strategy || t.strategy_name || 'default') === candidateStrat
+  ).length;
+
+  const snapshot: PortfolioAdmissionSnapshot = {
+    open_positions_at_entry: openCount,
+    same_direction_open_at_entry: sameDirectionCount,
+    strategy_open_at_entry: strategyCount,
+  };
+
+  if (openCount >= limits.maxOpenPositions) {
+    return {
+      allowed: false,
+      reason: 'MAX_OPEN_POSITIONS',
+      detail: `Open positions (${openCount}) reached portfolio cap (${limits.maxOpenPositions})`,
+      snapshot,
+    };
+  }
+  if (sameDirectionCount >= limits.maxSameDirection) {
+    return {
+      allowed: false,
+      reason: 'MAX_SAME_DIRECTION',
+      detail: `Same-direction ${candidate.type} open positions (${sameDirectionCount}) reached cap (${limits.maxSameDirection})`,
+      snapshot,
+    };
+  }
+  if (strategyCount >= limits.maxPerStrategy) {
+    return {
+      allowed: false,
+      reason: 'MAX_PER_STRATEGY',
+      detail: `Open positions for strategy ${candidateStrat} (${strategyCount}) reached cap (${limits.maxPerStrategy})`,
+      snapshot,
+    };
+  }
+
+  return { allowed: true, snapshot };
+}
 
 export interface RiskLimits {
   maxPortfolioRisk: number;        // Max % of capital at risk (e.g., 0.02 = 2%)
@@ -450,6 +513,17 @@ export class RiskManager {
     // (Would need position tracking for full implementation)
     
     return { approved: true };
+  }
+
+  /**
+   * Phase 1 portfolio admission check enforcing concurrent open, direction, and strategy caps
+   */
+  evaluatePortfolioAdmission(
+    openTrades: Signal[],
+    candidate: Signal,
+    limits: PortfolioAdmissionLimits = PHASE1_CONFIG.portfolioRisk
+  ): PortfolioAdmissionResult {
+    return evaluatePortfolioAdmission(openTrades, candidate, limits);
   }
 
   /**

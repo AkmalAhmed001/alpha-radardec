@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { createChart, ColorType, IChartApi, CandlestickSeries } from 'lightweight-charts';
 import { Signal, Kline } from '../types';
+import { buildChartPriceLines, getPriceFormatForValue } from '../lib/risk/risk_display';
 
 interface Props {
   symbol: string;
@@ -44,12 +45,20 @@ export function LiveChart({ symbol, signal, data }: Props) {
       }
     };
 
+    const refPrice = signal.price || data[data.length - 1]?.close || 1;
+    const priceFormat = getPriceFormatForValue(refPrice);
+
     const candlestickSeries = chart.addSeries(CandlestickSeries, {
       upColor: '#22c55e',
       downColor: '#ef4444',
       borderVisible: false,
       wickUpColor: '#22c55e',
       wickDownColor: '#ef4444',
+      priceFormat: {
+        type: 'price',
+        precision: priceFormat.precision,
+        minMove: priceFormat.minMove,
+      },
     });
 
     // Deduplicate and sort strictly ascending by Unix timestamp (seconds)
@@ -80,59 +89,8 @@ export function LiveChart({ symbol, signal, data }: Props) {
       chart.timeScale().fitContent();
     }
 
-    if (Number.isFinite(signal.price) && signal.price > 0) {
-      candlestickSeries.createPriceLine({
-        price: signal.price,
-        color: '#3b82f6',
-        lineWidth: 2,
-        lineStyle: 0,
-        axisLabelVisible: true,
-        title: 'ENTRY',
-      });
-    }
-
-    if (signal.risk?.stop_loss && Number.isFinite(signal.risk.stop_loss)) {
-      candlestickSeries.createPriceLine({
-        price: signal.risk.stop_loss,
-        color: '#ef4444',
-        lineWidth: 2,
-        lineStyle: 2,
-        axisLabelVisible: true,
-        title: 'SL',
-      });
-    }
-
-    if (signal.risk?.tp1 && Number.isFinite(signal.risk.tp1)) {
-      candlestickSeries.createPriceLine({
-        price: signal.risk.tp1,
-        color: '#86efac',
-        lineWidth: 1,
-        lineStyle: 3,
-        axisLabelVisible: true,
-        title: 'TP1',
-      });
-    }
-
-    if (signal.risk?.tp2 && Number.isFinite(signal.risk.tp2)) {
-      candlestickSeries.createPriceLine({
-        price: signal.risk.tp2,
-        color: '#4ade80',
-        lineWidth: 1,
-        lineStyle: 2,
-        axisLabelVisible: true,
-        title: 'TP2',
-      });
-    }
-
-    if (signal.risk?.tp3 && Number.isFinite(signal.risk.tp3)) {
-      candlestickSeries.createPriceLine({
-        price: signal.risk.tp3,
-        color: '#22c55e',
-        lineWidth: 2,
-        lineStyle: 2,
-        axisLabelVisible: true,
-        title: 'TP3',
-      });
+    for (const line of buildChartPriceLines(signal)) {
+      candlestickSeries.createPriceLine(line);
     }
 
     const resizeObserver =

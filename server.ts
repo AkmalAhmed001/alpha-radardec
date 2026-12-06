@@ -13,6 +13,8 @@ import {
   fetchExchangeInfo,
   fetchPremiumIndexMap,
   fetchSelectiveOpenInterestVelocity,
+  fetchHistoricalFundingRates,
+  fetchFundingIntervalHours,
 } from './src/lib/binance';
 import { evaluateAlphaRadarV7 } from './src/lib/strategies/engine_v7_mtf';
 import { evaluatePumpRejection } from './src/lib/strategies/pump_rejection';
@@ -32,12 +34,17 @@ import {
   saveScannerRun,
   getActiveSignals,
   saveActiveSignals,
-  logSignalOutcome,
   getRecentClosedSignals,
   getSymbolFreezes,
   saveSymbolFreezes,
   saveFundingPreset,
   getFundingPreset,
+  getLatestScannerSignals,
+  getLatestScanCycle,
+  admitPaperTradeAtomically,
+  closePaperTradeAtomically,
+  recordRejectedSignal,
+  recordSuppressedSignal,
 } from './src/lib/persistence';
 import {
   simulateTrade,
@@ -45,14 +52,18 @@ import {
   evaluateAndAdvancePaperTrade,
   closePaperTradeManually,
   getPaperTradeKey,
-  MAX_SIMILAR_TRADES_PER_SYMBOL,
+  STOP_OUT_COOLDOWN_MS,
   SYMBOL_FREEZE_MS,
-  evaluateSymbolTradeEligibility,
+  evaluateEntryRealism,
+  finalizeClosedTradeCosts,
+  isStopLossClosure,
   pruneExpiredFreezes,
   syncSymbolFreezesFromTrades,
 } from './src/lib/paper';
+import { DEFAULT_CONFIG_HASH, PHASE1_CONFIG } from './src/config/phase1';
+import { RiskManager } from './src/lib/risk/risk_manager';
 import { Mutex } from 'async-mutex';
-import { computeAnalytics } from './src/lib/analytics';
+import { computeAnalytics, getNetAfterCostsPerformanceStats } from './src/lib/analytics';
 import { getWatchlistApi, addToWatchlistApi, removeFromWatchlistApi } from './src/lib/db';
 import { getNewsHealth } from './src/lib/news';
 import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
@@ -97,9 +108,12 @@ const REQUIRED_CANDLES = 200;
 const MIN_QUOTE_VOLUME_USD = Number(process.env.MIN_QUOTE_VOLUME_USD) || 5_000_000;
 // This deployment is intentionally scanner-only. No env var may enable order execution.
 const SCANNER_ONLY = true;
-const scanLimit = pLimit(20);
-const klineFetchLimit = pLimit(12);
+const scanLimit = pLimit(8);
+const klineFetchLimit = pLimit(6);
 const paperSyncMutex = new Mutex();
+const portfolioRiskManager = new RiskManager({
+  maxOpenPositions: PHASE1_CONFIG.portfolioRisk.maxOpenPositions,
+});
 let latestScanSignals: Signal[] = [];
 let latestScanSummary: any = null;
 let isScanRunning = false;
@@ -136,7 +150,6 @@ function emptyGateBreakdown(): Record<FundingGateStage, number> {
     MTF_REGIME: 0,
     OI_CROWDING: 0,
     CANDLE_TRIGGER: 0,
-    RSI_EXTREME: 0,
     VWAP_DIST: 0,
     VOLUME: 0,
     CONFIDENCE: 0,
@@ -199,7 +212,8 @@ function getFrozenSymbolsSnapshot(openTrades: Signal[], now: number = Date.now()
 async function syncPaperTradesState(
   providedTickers?: Ticker[],
   now: number = Date.now(),
-  persistAlways: boolean = false
+  persistAlways: boolean = false,
+  providedTickerTimestamp?: number
 ): Promise<{
   openTrades: Signal[];
   frozenSymbols: Array<{ symbol: string; freezeUntil: number; openCount: number }>;
@@ -208,7 +222,12 @@ async function syncPaperTradesState(
 }> {
   return paperSyncMutex.runExclusive(async () => {
     let tickersToUse = providedTickers && providedTickers.length > 0 ? providedTickers : marketTickers;
-    if (tickersToUse.length === 0 || now - lastMarketRefresh >= 12_000) {
+    let tickerObservedAt =
+      providedTickers && providedTickers.length > 0
+        ? (providedTickerTimestamp ?? lastMarketRefresh) || now
+        : lastMarketRefresh;
+
+    if (tickersToUse.length === 0 || now - tickerObservedAt >= 12_000) {
       try {
         const fresh = await fetchTickers();
         if (fresh.length > 0) {
@@ -216,9 +235,10 @@ async function syncPaperTradesState(
           marketTickers = fresh;
           allTickers = fresh;
           lastMarketRefresh = Date.now();
+          tickerObservedAt = lastMarketRefresh;
         }
       } catch {
-        // Keep existing cached tickers on transient network hiccups
+        // Keep existing cached tickers; entry realism explicitly checks ticker age before admitting new entries.
       }
     }
 
@@ -227,7 +247,7 @@ async function syncPaperTradesState(
 
     const [openPaper, recentClosed] = await Promise.all([
       getActiveSignals(),
-      getRecentClosedSignals(now - SYMBOL_FREEZE_MS),
+      getRecentClosedSignals(now - STOP_OUT_COOLDOWN_MS),
     ]);
 
     const remainingPaper: Signal[] = [];
@@ -244,21 +264,44 @@ async function syncPaperTradesState(
 
       const evaluation = evaluateAndAdvancePaperTrade(withKey, currentTicker.price, now);
       if (evaluation.status === 'CLOSED') {
-        const savedClosed = await logSignalOutcome(
+        let fundingRates: Awaited<ReturnType<typeof fetchHistoricalFundingRates>> | null = null;
+        let fundingInterval: number | null | undefined = undefined;
+        try {
+          const openedAt = evaluation.trade.opened_at ?? evaluation.trade.timestamp ?? now;
+          [fundingRates, fundingInterval] = await Promise.all([
+            fetchHistoricalFundingRates(evaluation.trade.symbol, openedAt, now),
+            fetchFundingIntervalHours(evaluation.trade.symbol),
+          ]);
+        } catch {
+          fundingRates = null;
+          fundingInterval = null;
+        }
+
+        const costedTrade = finalizeClosedTradeCosts(
           evaluation.trade,
+          fundingRates,
+          PHASE1_CONFIG.costModel,
+          fundingInterval
+        );
+
+        const closeResult = await closePaperTradeAtomically(
+          costedTrade,
           evaluation.outcome!,
           evaluation.pnlPct!,
           {
             exitPrice: evaluation.exitPrice,
             exitReason: evaluation.exitReason,
-            peakPnl: evaluation.trade.peak_pnl,
-            maxDrawdownPnl: evaluation.trade.max_drawdown_pnl,
-            lifecycle: evaluation.trade.lifecycle,
-            risk: evaluation.trade.risk,
+            peakPnl: costedTrade.peak_pnl,
+            maxDrawdownPnl: costedTrade.max_drawdown_pnl,
+            lifecycle: costedTrade.lifecycle,
+            risk: costedTrade.risk,
             closedAt: now,
           }
         );
-        newlyClosed.push(savedClosed);
+
+        if (closeResult.closed && closeResult.signal) {
+          newlyClosed.push(closeResult.signal);
+        }
       } else {
         if (evaluation.changed) stageOrSlChanged = true;
         remainingPaper.push(evaluation.trade);
@@ -277,49 +320,130 @@ async function syncPaperTradesState(
       remainingPaper,
       mergedRecentClosed,
       symbolFreezeMap,
-      now
+      now,
+      STOP_OUT_COOLDOWN_MS
     );
 
     let addedPaper = 0;
-    let skippedFreezeOrCap = 0;
+    let skippedRejections = 0;
+    let workingOpenTrades = [...remainingPaper];
+
     for (const sig of latestScanSignals) {
       const key = getPaperTradeKey(sig);
-      const existing =
+      const existingSameSignal =
         openByKey.get(key) ||
-        remainingPaper.find((p) => p.sourceSignalId === sig.id || p.id === `${sig.id}-paper`);
-      if (!existing) {
-        const prevFreeze = symbolFreezeMap.get(sig.symbol);
-        const eligibility = evaluateSymbolTradeEligibility(
-          sig.symbol,
-          remainingPaper,
-          mergedRecentClosed,
-          symbolFreezeMap,
-          now
-        );
-        if (!eligibility.allowed) {
-          skippedFreezeOrCap++;
-          if (symbolFreezeMap.get(sig.symbol) !== prevFreeze) {
-            freezesChanged = true;
-          }
-          continue;
+        workingOpenTrades.find((p) => p.sourceSignalId === sig.id || p.id === `${sig.id}-paper`);
+      if (existingSameSignal) {
+        if (!existingSameSignal.paperTradeKey) {
+          existingSameSignal.paperTradeKey = key;
         }
+        continue;
+      }
 
-        const ticker = tickerMap.get(sig.symbol);
-        const opened = simulateTrade(sig, now);
-        const marked = ticker ? markPaperTradeToMarket(opened, ticker.price, now) : opened;
-        remainingPaper.push(marked);
-        openByKey.set(key, marked);
-        addedPaper++;
+      const ticker = tickerMap.get(sig.symbol);
+      const entryRealism = evaluateEntryRealism(sig, ticker, tickerObservedAt, now, PHASE1_CONFIG);
+      if (!entryRealism.allowed) {
+        skippedRejections++;
+        await recordRejectedSignal({
+          ts: now,
+          symbol: sig.symbol,
+          strategy: sig.strategy || sig.strategy_name || 'default',
+          side: sig.type,
+          score: sig.score,
+          reason: entryRealism.reason || 'ENTRY_REALISM_REJECTED',
+          barCloseTime: sig.signal_bar_close_time ?? sig.timestamp,
+          configHash: DEFAULT_CONFIG_HASH,
+          details: {
+            detail: entryRealism.detail,
+            signalReferencePrice: entryRealism.signalReferencePrice,
+            livePrice: entryRealism.entryPrice,
+            entrySlippagePct: entryRealism.entrySlippagePct,
+          },
+        });
+        continue;
+      }
 
-        if (eligibility.recentCount + 1 >= MAX_SIMILAR_TRADES_PER_SYMBOL) {
-          symbolFreezeMap.set(sig.symbol, now + SYMBOL_FREEZE_MS);
+      // Portfolio & risk-manager pre-check alongside atomic DB transaction admission
+      const prePortfolioCheck = portfolioRiskManager.evaluatePortfolioAdmission(
+        workingOpenTrades,
+        sig,
+        PHASE1_CONFIG.portfolioRisk
+      );
+      if (!prePortfolioCheck.allowed) {
+        skippedRejections++;
+        await recordRejectedSignal({
+          ts: now,
+          symbol: sig.symbol,
+          strategy: sig.strategy || sig.strategy_name || 'default',
+          side: sig.type,
+          score: sig.score,
+          reason: prePortfolioCheck.reason || 'PORTFOLIO_CAP_REACHED',
+          barCloseTime: sig.signal_bar_close_time ?? sig.timestamp,
+          configHash: DEFAULT_CONFIG_HASH,
+          details: {
+            detail: prePortfolioCheck.detail,
+            snapshot: prePortfolioCheck.snapshot,
+          },
+        });
+        continue;
+      }
+
+      const admission = await admitPaperTradeAtomically(
+        sig,
+        (snapshot) => {
+          const opened = simulateTrade(sig, now, {
+            config: PHASE1_CONFIG,
+            admissionSnapshot: snapshot,
+            entryRealism: {
+              signalReferencePrice: entryRealism.signalReferencePrice!,
+              entryPrice: entryRealism.entryPrice!,
+              entrySlippagePct: entryRealism.entrySlippagePct!,
+              estimatedExecutionSlippagePct: entryRealism.estimatedExecutionSlippagePct!,
+              liquidityTier: entryRealism.liquidityTier!,
+            },
+          });
+          return markPaperTradeToMarket(opened, entryRealism.entryPrice!, now);
+        },
+        {
+          now,
+          cooldownMs: STOP_OUT_COOLDOWN_MS,
+          portfolioLimits: PHASE1_CONFIG.portfolioRisk,
+        }
+      );
+
+      if (!admission.admitted || !admission.trade) {
+        skippedRejections++;
+        if (admission.reason !== 'DUPLICATE_SIGNAL_ID') {
+          await recordRejectedSignal({
+            ts: now,
+            symbol: sig.symbol,
+            strategy: sig.strategy || sig.strategy_name || 'default',
+            side: sig.type,
+            score: sig.score,
+            reason: admission.reason || 'ADMISSION_REJECTED',
+            barCloseTime: sig.signal_bar_close_time ?? sig.timestamp,
+            configHash: DEFAULT_CONFIG_HASH,
+            details: {
+              detail: admission.detail,
+              snapshot: admission.snapshot,
+            },
+          });
+        }
+        continue;
+      }
+
+      workingOpenTrades = admission.openTradesAfter ?? [...workingOpenTrades, admission.trade];
+      openByKey.set(key, admission.trade);
+      addedPaper++;
+    }
+
+    for (const closed of newlyClosed) {
+      if (isStopLossClosure(closed)) {
+        const until = (closed.closed_at ?? now) + STOP_OUT_COOLDOWN_MS;
+        if (until > (symbolFreezeMap.get(closed.symbol) || 0)) {
+          symbolFreezeMap.set(closed.symbol, until);
           freezesChanged = true;
-          console.log(
-            `[PAPER] ${sig.symbol} reached ${MAX_SIMILAR_TRADES_PER_SYMBOL} trades; frozen for 2 hours.`
-          );
         }
-      } else if (!existing.paperTradeKey) {
-        existing.paperTradeKey = key;
       }
     }
 
@@ -329,24 +453,27 @@ async function syncPaperTradesState(
       addedPaper > 0 ||
       stageOrSlChanged;
 
-    if (shouldPersistActive && (remainingPaper.length > 0 || openPaper.length > 0)) {
-      await saveActiveSignals(remainingPaper, true);
+    if (shouldPersistActive && (workingOpenTrades.length > 0 || openPaper.length > 0)) {
+      await saveActiveSignals(workingOpenTrades, true);
+    } else if (workingOpenTrades.length > 0) {
+      await saveActiveSignals(workingOpenTrades, false);
     }
     if (freezesChanged) {
       await saveSymbolFreezes(Object.fromEntries(symbolFreezeMap.entries()));
     }
     if (newlyClosed.length > 0 || addedPaper > 0 || stageOrSlChanged) {
       cachedDashboard = null;
+      cachedDashboardKey = '';
     }
-    if (addedPaper > 0 || newlyClosed.length > 0 || skippedFreezeOrCap > 0) {
+    if (addedPaper > 0 || newlyClosed.length > 0 || skippedRejections > 0) {
       console.log(
-        `[PAPER] Opened=${addedPaper}, Closed=${newlyClosed.length}, Skipped=${skippedFreezeOrCap} (2-trade cap/2h freeze), Active=${remainingPaper.length}.`
+        `[PAPER] Opened=${addedPaper}, Closed=${newlyClosed.length}, Rejected=${skippedRejections}, Active=${workingOpenTrades.length}/${PHASE1_CONFIG.portfolioRisk.maxOpenPositions}.`
       );
     }
 
     return {
-      openTrades: remainingPaper,
-      frozenSymbols: getFrozenSymbolsSnapshot(remainingPaper, now),
+      openTrades: workingOpenTrades,
+      frozenSymbols: getFrozenSymbolsSnapshot(workingOpenTrades, now),
       closedCount: newlyClosed.length,
       openedCount: addedPaper,
     };
@@ -357,7 +484,7 @@ async function getCachedScannerKlines(symbol: string, interval: '15m' | '1h' | '
   const key = `${symbol}:${interval}`;
   const now = Date.now();
   const intervalMs = interval === '15m' ? 15 * 60_000 : interval === '1h' ? 60 * 60_000 : 4 * 60 * 60_000;
-  const ttl = interval === '15m' ? 45_000 : interval === '1h' ? 4 * 60_000 : 12 * 60_000;
+  const ttl = interval === '15m' ? 50_000 : interval === '1h' ? 4 * 60_000 : 12 * 60_000;
   const cached = klineCache.get(key);
   if (cached && cached.expires > now && cached.data.length >= REQUIRED_CANDLES) {
     return cached.data;
@@ -368,9 +495,24 @@ async function getCachedScannerKlines(symbol: string, interval: '15m' | '1h' | '
     (candle) => Number.isFinite(candle.time) && candle.time + intervalMs <= Date.now() - 1_000
   );
   const candles = closedCandles.slice(-REQUIRED_CANDLES);
+
+  if (candles.length >= REQUIRED_CANDLES) {
+    klineCache.set(key, {
+      data: candles,
+      expires: Date.now() + ttl,
+    });
+    return candles;
+  }
+
+  // Stale-while-revalidate fallback: if fetch failed or rate-limited but existing cached candles are valid, retain them
+  if (cached && cached.data.length >= REQUIRED_CANDLES) {
+    cached.expires = Date.now() + 30_000;
+    return cached.data;
+  }
+
   klineCache.set(key, {
     data: candles,
-    expires: Date.now() + (candles.length >= REQUIRED_CANDLES ? ttl : 10_000),
+    expires: Date.now() + 15_000,
   });
   return candles;
 }
@@ -385,6 +527,7 @@ const globalLimiter = rateLimit({ windowMs: 60_000, max: 120, standardHeaders: t
 const strictLimiter = rateLimit({ windowMs: 60_000, max: 20, standardHeaders: true, legacyHeaders: false });
 
 let cachedDashboard: any = null;
+let cachedDashboardKey: string = '';
 let lastDashboardFetch = 0;
 
 let EMERGENCY_SYSTEM_HALT = false;
@@ -425,30 +568,30 @@ async function runTasks() {
     let errors = 0;
 
     const evaluations = await Promise.all(
-      symbols.map((symbol) =>
-        scanLimit(async () => {
-          const ticker = tickerMap.get(symbol);
-          if (!ticker) {
-            return {
-              record: { symbol, status: 'TICKER_MISSING', reason: 'No futures 24h ticker returned by Binance' },
-              signal: null as Signal | null,
-              fundingDiag: null as FundingExtremeCandidate | null,
-            };
-          }
+      symbols.map((symbol) => {
+        const ticker = tickerMap.get(symbol);
+        if (!ticker) {
+          return Promise.resolve({
+            record: { symbol, status: 'TICKER_MISSING', reason: 'No futures 24h ticker returned by Binance' },
+            signal: null as Signal | null,
+            fundingDiag: null as FundingExtremeCandidate | null,
+          });
+        }
 
-          if (ticker.quoteVolume < MIN_QUOTE_VOLUME_USD) {
-            return {
-              record: {
-                symbol,
-                status: 'LOW_LIQUIDITY',
-                reason: `24h quote volume ${Math.round(ticker.quoteVolume)} below USD ${MIN_QUOTE_VOLUME_USD}`,
-              },
-              signal: null as Signal | null,
-              fundingDiag: null as FundingExtremeCandidate | null,
-            };
-          }
+        if (ticker.quoteVolume < MIN_QUOTE_VOLUME_USD) {
+          return Promise.resolve({
+            record: {
+              symbol,
+              status: 'LOW_LIQUIDITY',
+              reason: `24h quote volume ${Math.round(ticker.quoteVolume)} below USD ${MIN_QUOTE_VOLUME_USD}`,
+            },
+            signal: null as Signal | null,
+            fundingDiag: null as FundingExtremeCandidate | null,
+          });
+        }
 
-          eligibleSymbols++;
+        eligibleSymbols++;
+        return scanLimit(async () => {
           try {
             const [klines15m, klines1h, klines4h] = await Promise.all([
               getCachedScannerKlines(symbol, '15m'),
@@ -520,6 +663,7 @@ async function runTasks() {
             if (fundingResult?.signal) candidates.push(fundingResult.signal);
             candidates.sort((a, b) => b.score - a.score);
             const bestSignal = candidates[0] ?? null;
+            const suppressedCandidates = candidates.slice(1);
 
             const primaryStatus = bestSignal
               ? 'SIGNAL'
@@ -544,6 +688,7 @@ async function runTasks() {
                 },
               },
               signal: bestSignal,
+              suppressedCandidates,
               fundingDiag,
             };
           } catch (error: any) {
@@ -554,8 +699,8 @@ async function runTasks() {
               fundingDiag: null as FundingExtremeCandidate | null,
             };
           }
-        })
-      )
+        });
+      })
     );
 
     prevFundingRatesSnapshot = new Map(
@@ -611,15 +756,32 @@ async function runTasks() {
       console.error('[SCANNER] Failed to persist scan cycle:', dbError?.message || dbError);
     }
 
+    // Record suppressed competing signals without altering bestSignal selection
+    for (const ev of evaluations) {
+      const best = ev.signal;
+      const suppressedList = (ev as any).suppressedCandidates as Signal[] | undefined;
+      if (!best || !suppressedList?.length) continue;
+      for (const sup of suppressedList) {
+        await recordSuppressedSignal({
+          ts: finishedAt,
+          signal: sup,
+          winningStrategy: best.strategy || best.strategy_name || 'default',
+          winningScore: best.score,
+          configHash: DEFAULT_CONFIG_HASH,
+        });
+      }
+    }
+
     // Paper-trading tracker (simulated only — never submits exchange orders)
     try {
-      await syncPaperTradesState(tickers, finishedAt, true);
+      await syncPaperTradesState(tickers, finishedAt, true, lastMarketRefresh);
     } catch (paperErr: any) {
       console.error('[PAPER] Failed to update paper trades:', paperErr?.message || paperErr);
     }
 
     marketSentimentVibe = 'V7.0 multi-timeframe scanner only';
     cachedDashboard = null;
+    cachedDashboardKey = '';
     console.log(
       `[SCANNER] Cycle complete: symbols=${symbols.length}, liquid=${eligibleSymbols}, ` +
         `evaluated=${symbolsScanned}, signals=${latestScanSignals.length}, skipped=${errors}, ` +
@@ -652,19 +814,23 @@ async function startServer() {
   async function getEnrichedSignalsAndOpenTrades() {
     const { openTrades, frozenSymbols } = await syncPaperTradesState(marketTickers, Date.now(), false);
 
+    const matchedTradeIds = new Set<string>();
     const findMatch = (sig: Signal): Signal | undefined => {
       const key = getPaperTradeKey(sig);
-      return openTrades.find(
+      const match = openTrades.find(
         (p) => p.paperTradeKey === key || p.sourceSignalId === sig.id || p.id === `${sig.id}-paper`
       );
+      if (match) matchedTradeIds.add(match.id);
+      return match;
     };
 
-    const enrichedSignals = latestScanSignals.map((sig) => {
+    const enrichedFromScan = latestScanSignals.map((sig) => {
       const match = findMatch(sig);
       if (!match) return sig;
       return {
         ...sig,
         mode: 'PAPER' as const,
+        opened_at: match.opened_at ?? sig.opened_at,
         currentPrice: match.currentPrice ?? sig.price,
         pnl: match.pnl ?? 0,
         peak_pnl: match.peak_pnl,
@@ -675,7 +841,16 @@ async function startServer() {
       };
     });
 
-    return { signals: enrichedSignals, openTrades, frozenSymbols };
+    // Ensure earlier open paper trades remain visible & live-updated in the UI feed even after newer scan cycles
+    const carriedOpenTrades = openTrades.filter((t) => !matchedTradeIds.has(t.id));
+    const signals = [...carriedOpenTrades, ...enrichedFromScan].sort((a, b) => {
+      const aTime = a.opened_at ?? a.timestamp ?? 0;
+      const bTime = b.opened_at ?? b.timestamp ?? 0;
+      if (bTime !== aTime) return bTime - aTime;
+      return (b.score ?? 0) - (a.score ?? 0);
+    });
+
+    return { signals, openTrades, frozenSymbols };
   }
 
   app.get('/api/health', (_req, res) => {
@@ -713,7 +888,7 @@ async function startServer() {
   });
 
   app.get('/api/paper-trades/records', requireAuth, async (req, res) => {
-    const limitHistory = Math.min(parseInt(req.query.limit as string) || 500, 1000);
+    const limitHistory = Math.min(parseInt(req.query.limit as string) || 2000, 5000);
     try {
       const [{ openTrades, frozenSymbols }, allHistory, totalClosedCount] = await Promise.all([
         syncPaperTradesState(marketTickers, Date.now(), false),
@@ -722,12 +897,18 @@ async function startServer() {
       ]);
 
       const closedRecords = allHistory.filter((s) => Boolean(s.outcome));
-      const wins = closedRecords.filter((s) => (s.final_pnl ?? 0) > 0);
-      const losses = closedRecords.filter((s) => (s.final_pnl ?? 0) < 0);
-      const grossProfit = wins.reduce((sum, s) => sum + (s.final_pnl ?? 0), 0);
-      const grossLoss = Math.abs(losses.reduce((sum, s) => sum + (s.final_pnl ?? 0), 0));
-      const realizedPnL = closedRecords.reduce((sum, s) => sum + (s.final_pnl ?? 0), 0);
-      const unrealizedPnL = openTrades.reduce((sum, t) => sum + (t.pnl ?? 0), 0);
+      const validGrossRecords = closedRecords.filter(
+        (s) => typeof s.final_pnl === 'number' && Number.isFinite(s.final_pnl)
+      );
+      const wins = validGrossRecords.filter((s) => s.final_pnl! > 0);
+      const losses = validGrossRecords.filter((s) => s.final_pnl! < 0);
+      const grossProfit = wins.reduce((sum, s) => sum + s.final_pnl!, 0);
+      const grossLoss = Math.abs(losses.reduce((sum, s) => sum + s.final_pnl!, 0));
+      const realizedPnL = validGrossRecords.reduce((sum, s) => sum + s.final_pnl!, 0);
+      const unrealizedPnL = openTrades.reduce(
+        (sum, t) => sum + (typeof t.pnl === 'number' && Number.isFinite(t.pnl) ? t.pnl : 0),
+        0
+      );
       const durations = closedRecords
         .map((s) => s.duration_mins)
         .filter((d): d is number => typeof d === 'number' && Number.isFinite(d));
@@ -735,7 +916,16 @@ async function startServer() {
         durations.length > 0
           ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
           : 0;
-      const pnls = closedRecords.map((s) => s.final_pnl ?? 0);
+      const pnls = validGrossRecords.map((s) => s.final_pnl!);
+      const netAfterCosts = getNetAfterCostsPerformanceStats(closedRecords);
+      const provisionalCount = closedRecords.filter(
+        (s) =>
+          typeof s.final_pnl !== 'number' ||
+          !Number.isFinite(s.final_pnl) ||
+          s.funding_accounting_status === 'INCOMPLETE' ||
+          typeof s.final_pnl_net_pct !== 'number' ||
+          !Number.isFinite(s.final_pnl_net_pct)
+      ).length;
 
       res.json({
         mode: 'SCANNER_ONLY',
@@ -747,12 +937,14 @@ async function startServer() {
         summary: {
           openCount: openTrades.length,
           closedCount: closedRecords.length,
-          wins: closedRecords.filter((s) => s.outcome === 'TP').length,
-          losses: closedRecords.filter((s) => s.outcome === 'SL').length,
-          expired: closedRecords.filter((s) => s.outcome === 'EXPIRED').length,
-          manual: closedRecords.filter((s) => s.outcome === 'MANUAL').length,
-          winRate: closedRecords.length > 0
-            ? (closedRecords.filter((s) => s.outcome === 'TP').length / closedRecords.length) * 100
+          finalizedGrossCount: validGrossRecords.length,
+          provisionalCount,
+          wins: validGrossRecords.filter((s) => s.outcome === 'TP').length,
+          losses: validGrossRecords.filter((s) => s.outcome === 'SL').length,
+          expired: validGrossRecords.filter((s) => s.outcome === 'EXPIRED').length,
+          manual: validGrossRecords.filter((s) => s.outcome === 'MANUAL').length,
+          winRate: validGrossRecords.length > 0
+            ? (validGrossRecords.filter((s) => s.outcome === 'TP').length / validGrossRecords.length) * 100
             : null,
           realizedPnL,
           unrealizedPnL,
@@ -763,6 +955,7 @@ async function startServer() {
           worstTradePnl: pnls.length > 0 ? Math.min(...pnls) : 0,
           tp1ReachedCount: closedRecords.filter((s) => Boolean(s.lifecycle?.tp1_hit_at)).length,
           tp2ReachedCount: closedRecords.filter((s) => Boolean(s.lifecycle?.tp2_hit_at)).length,
+          netAfterCosts,
         },
         lastUpdated: Date.now(),
       });
@@ -805,20 +998,49 @@ async function startServer() {
         }
 
         const { trade: closedTrade, exitPrice, pnlPct } = closePaperTradeManually(target, livePrice, now);
-        const closedRecord = await logSignalOutcome(closedTrade, 'MANUAL', pnlPct, {
+        let fundingRates: Awaited<ReturnType<typeof fetchHistoricalFundingRates>> | null = null;
+        let fundingInterval: number | null | undefined = undefined;
+        try {
+          const openedAt = closedTrade.opened_at ?? closedTrade.timestamp ?? now;
+          [fundingRates, fundingInterval] = await Promise.all([
+            fetchHistoricalFundingRates(closedTrade.symbol, openedAt, now),
+            fetchFundingIntervalHours(closedTrade.symbol),
+          ]);
+        } catch {
+          fundingRates = null;
+          fundingInterval = null;
+        }
+        const costedClosed = finalizeClosedTradeCosts(
+          closedTrade,
+          fundingRates,
+          PHASE1_CONFIG.costModel,
+          fundingInterval
+        );
+
+        const closeResult = await closePaperTradeAtomically(costedClosed, 'MANUAL', pnlPct, {
           exitPrice,
           exitReason: 'MANUAL_CLOSE',
-          peakPnl: closedTrade.peak_pnl,
-          maxDrawdownPnl: closedTrade.max_drawdown_pnl,
-          lifecycle: closedTrade.lifecycle,
-          risk: closedTrade.risk,
+          peakPnl: costedClosed.peak_pnl,
+          maxDrawdownPnl: costedClosed.max_drawdown_pnl,
+          lifecycle: costedClosed.lifecycle,
+          risk: costedClosed.risk,
           closedAt: now,
         });
 
-        const remaining = openPaper.filter((t) => t.id !== target.id);
-        await saveActiveSignals(remaining, true);
+        const persistedClosed = closeResult.signal ?? costedClosed;
+        await ensureFreezesHydrated(now);
+        if (isStopLossClosure(persistedClosed)) {
+          const until = (persistedClosed.closed_at ?? now) + STOP_OUT_COOLDOWN_MS;
+          if (until > (symbolFreezeMap.get(persistedClosed.symbol) || 0)) {
+            symbolFreezeMap.set(persistedClosed.symbol, until);
+            await saveSymbolFreezes(Object.fromEntries(symbolFreezeMap.entries()));
+          }
+        }
+
+        const remaining = await getActiveSignals();
         cachedDashboard = null;
-        return { closedRecord, openTrades: remaining };
+        cachedDashboardKey = '';
+        return { closedRecord: persistedClosed, openTrades: remaining };
       });
 
       if (!result) {
@@ -924,6 +1146,7 @@ async function startServer() {
         latestFundingDiagnostics.activePreset = presetId;
         await saveFundingPreset(presetId);
         cachedDashboard = null;
+        cachedDashboardKey = '';
         res.json({
           success: true,
           activePreset: presetId,
@@ -947,12 +1170,18 @@ async function startServer() {
 
   app.get('/api/dashboard-refresh', requireAuth, dashboardLimiter, async (req, res) => {
     try {
-      if (cachedDashboard && Date.now() - lastDashboardFetch < 5000) {
+      const analyticsMode = (req.query.analyticsMode as 'LIVE' | 'PAPER' | 'ALL' | undefined) || 'ALL';
+      const forceRefresh = req.query.force === '1';
+      if (
+        !forceRefresh &&
+        cachedDashboard &&
+        cachedDashboardKey === analyticsMode &&
+        Date.now() - lastDashboardFetch < 5000
+      ) {
         return res.json({ ...cachedDashboard, source: 'cache-immediate' });
       }
 
-      const analyticsMode = req.query.analyticsMode as 'LIVE' | 'PAPER' | 'ALL' | undefined;
-      const limitHistory = 50;
+      const limitHistory = 500;
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 15000);
@@ -974,9 +1203,19 @@ async function startServer() {
       const openTrades = paperState.status === 'fulfilled' ? paperState.value.openTrades : [];
       const frozenSymbols = paperState.status === 'fulfilled' ? paperState.value.frozenSymbols : [];
 
-      const shorts = enrichedSignals
-        .filter((signal) => signal.type === 'SHORT')
-        .map((signal) => ({
+      const shortsBySymbol = new Map<string, {
+        symbol: string;
+        pump_pct: number;
+        current_change: number;
+        rotation_days: number;
+        pump_timestamp: number;
+        last_price: number;
+        vci: number;
+        vci_status: 'kill-zone' | 'weakening' | 'expansion';
+      }>();
+      for (const signal of enrichedSignals) {
+        if (signal.type !== 'SHORT') continue;
+        const candidate = {
           symbol: signal.symbol,
           pump_pct: signal.score,
           current_change: signal.indicators.candle_pct,
@@ -986,11 +1225,21 @@ async function startServer() {
           vci: signal.vci || 0,
           vci_status:
             (signal.vci || 0) >= 80
-              ? 'kill-zone'
+              ? ('kill-zone' as const)
               : (signal.vci || 0) >= 65
-                ? 'weakening'
-                : 'expansion',
-        }));
+                ? ('weakening' as const)
+                : ('expansion' as const),
+        };
+        const existing = shortsBySymbol.get(signal.symbol);
+        if (
+          !existing ||
+          candidate.pump_pct > existing.pump_pct ||
+          (candidate.pump_pct === existing.pump_pct && candidate.pump_timestamp > existing.pump_timestamp)
+        ) {
+          shortsBySymbol.set(signal.symbol, candidate);
+        }
+      }
+      const shorts = Array.from(shortsBySymbol.values());
 
       const response = {
         mode: 'SCANNER_ONLY',
@@ -1024,6 +1273,7 @@ async function startServer() {
       };
 
       cachedDashboard = response;
+      cachedDashboardKey = analyticsMode;
       lastDashboardFetch = Date.now();
       res.json({ ...response, source: 'live' });
     } catch (e: any) {
@@ -1149,6 +1399,10 @@ async function startServer() {
     });
   });
 
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1166,6 +1420,22 @@ async function startServer() {
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
+  }
+
+  try {
+    const [seededSignals, seededCycle] = await Promise.all([
+      getLatestScannerSignals(100),
+      getLatestScanCycle(),
+    ]);
+    if (seededSignals.length > 0) {
+      latestScanSignals = seededSignals;
+    }
+    if (seededCycle) {
+      latestScanSummary = seededCycle;
+      lastScanTime = seededCycle.finishedAt || 0;
+    }
+  } catch (seedErr: any) {
+    console.warn('[BOOT] Could not pre-hydrate scanner state from DB:', seedErr?.message || seedErr);
   }
 
   console.log('[SAFETY] SCANNER_ONLY is permanently enabled in this deployment; live orders are disabled.');

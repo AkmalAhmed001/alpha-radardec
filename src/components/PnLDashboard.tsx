@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Signal } from '../types';
+import { NetAfterCostsBucketStats, Signal } from '../types';
 import { formatDistanceToNow } from 'date-fns';
 import {
   LineChart,
@@ -19,6 +19,8 @@ import {
   Search,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { fetchApiJson } from '../lib/apiFetch';
+import { buildPaperTradesCsv } from '../lib/csv';
 
 interface FrozenSymbolInfo {
   symbol: string;
@@ -29,6 +31,8 @@ interface FrozenSymbolInfo {
 interface PaperRecordsSummary {
   openCount: number;
   closedCount: number;
+  finalizedGrossCount?: number;
+  provisionalCount?: number;
   wins: number;
   losses: number;
   expired: number;
@@ -43,6 +47,11 @@ interface PaperRecordsSummary {
   worstTradePnl: number;
   tp1ReachedCount: number;
   tp2ReachedCount: number;
+  netAfterCosts?: NetAfterCostsBucketStats & {
+    simulated?: NetAfterCostsBucketStats;
+    retroEstimate?: NetAfterCostsBucketStats;
+    unassigned?: NetAfterCostsBucketStats;
+  };
 }
 
 const EXIT_REASON_LABELS: Record<string, string> = {
@@ -95,18 +104,20 @@ export function PnLDashboard() {
     try {
       const token = await getToken();
       if (!token) return;
-      const res = await fetch('/api/paper-trades/records?limit=500', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return;
-      const data = await res.json();
+      const res = await fetchApiJson<any>(
+        '/api/paper-trades/records?limit=5000',
+        { headers: { Authorization: `Bearer ${token}` } },
+        { maxRetries: 3, baseDelayMs: 1200 }
+      );
+      if (!res.ok || !res.data) return;
+      const data = res.data;
       if (Array.isArray(data.openTrades)) setOpenTrades(data.openTrades);
       if (Array.isArray(data.closedRecords)) setClosedRecords(data.closedRecords);
       if (typeof data.totalClosedCount === 'number') setTotalClosedCount(data.totalClosedCount);
       if (Array.isArray(data.frozenSymbols)) setFrozenSymbols(data.frozenSymbols);
       if (data.summary) setSummary(data.summary);
-    } catch (e) {
-      console.error('Error fetching paper PnL & records:', e);
+    } catch {
+      // Transient error handled gracefully
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -130,18 +141,21 @@ export function PnLDashboard() {
     try {
       const token = await getToken();
       if (!token) return;
-      const res = await fetch(`/api/paper-trades/${encodeURIComponent(tradeId)}/close`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
+      const res = await fetchApiJson<any>(
+        `/api/paper-trades/${encodeURIComponent(tradeId)}/close`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
         },
-      });
-      const payload = await res.json();
+        { maxRetries: 2, baseDelayMs: 1000 }
+      );
       if (!res.ok) {
-        setActionMessage({ type: 'err', text: payload?.error || `Failed to close ${symbol}` });
+        setActionMessage({ type: 'err', text: res.error || `Failed to close ${symbol}` });
       } else {
-        const pnl = payload?.closedRecord?.final_pnl ?? 0;
+        const pnl = res.data?.closedRecord?.final_pnl ?? 0;
         setActionMessage({
           type: 'ok',
           text: `Closed ${symbol} paper position (${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}%) and archived to records.`,
@@ -187,56 +201,24 @@ export function PnLDashboard() {
 
   const chartData = useMemo(() => {
     let running = 0;
-    return chronologicalClosed.map((t) => {
-      const pnl = t.final_pnl ?? 0;
-      running += pnl;
-      const ts = t.closed_at || t.timestamp || 0;
-      return {
-        symbol: t.symbol,
-        time: ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—',
-        pnl: Number(pnl.toFixed(2)),
-        cum: Number(running.toFixed(2)),
-        reason: (t.exit_reason && EXIT_REASON_LABELS[t.exit_reason]) || t.outcome || 'CLOSED',
-      };
-    });
+    return chronologicalClosed
+      .filter((t) => typeof t.final_pnl === 'number' && Number.isFinite(t.final_pnl))
+      .map((t) => {
+        const pnl = t.final_pnl!;
+        running += pnl;
+        const ts = t.closed_at || t.timestamp || 0;
+        return {
+          symbol: t.symbol,
+          time: ts ? new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—',
+          pnl: Number(pnl.toFixed(2)),
+          cum: Number(running.toFixed(2)),
+          reason: (t.exit_reason && EXIT_REASON_LABELS[t.exit_reason]) || t.outcome || 'CLOSED',
+        };
+      });
   }, [chronologicalClosed]);
 
   const handleExportCsv = () => {
-    const headers = [
-      'ID',
-      'Symbol',
-      'Side',
-      'Strategy',
-      'Score',
-      'OpenedAt',
-      'ClosedAt',
-      'DurationMins',
-      'EntryPrice',
-      'ExitPrice',
-      'Outcome',
-      'ExitReason',
-      'FinalPnLPct',
-      'PeakPnLPct',
-      'MaxDrawdownPct',
-    ];
-    const rows = filteredRecords.map((r) => [
-      r.id,
-      r.symbol,
-      r.type,
-      r.strategy_name || r.strategy || 'PAPER',
-      r.score ?? '',
-      r.opened_at || r.timestamp ? new Date(r.opened_at || r.timestamp).toISOString() : '',
-      r.closed_at ? new Date(r.closed_at).toISOString() : '',
-      r.duration_mins ?? '',
-      r.price,
-      r.exit_price ?? r.currentPrice ?? '',
-      r.outcome ?? '',
-      r.exit_reason ?? '',
-      (r.final_pnl ?? 0).toFixed(4),
-      (r.peak_pnl ?? 0).toFixed(4),
-      (r.max_drawdown_pnl ?? 0).toFixed(4),
-    ]);
-    const csv = [headers.join(','), ...rows.map((row) => row.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(','))].join('\n');
+    const csv = buildPaperTradesCsv(filteredRecords);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -252,12 +234,21 @@ export function PnLDashboard() {
     return <div className="p-6 text-zinc-400 font-mono text-sm">Loading Paper Trades &amp; Records...</div>;
   }
 
-  const unrealizedPnL = summary?.unrealizedPnL ?? openTrades.reduce((acc, t) => acc + (t.pnl || 0), 0);
-  const realizedPnL = summary?.realizedPnL ?? closedRecords.reduce((acc, curr) => acc + (curr.final_pnl || 0), 0);
+  const finalizedClosed = closedRecords.filter(
+    (t) => typeof t.final_pnl === 'number' && Number.isFinite(t.final_pnl)
+  );
+  const unrealizedPnL =
+    summary?.unrealizedPnL ??
+    openTrades.reduce((acc, t) => acc + (typeof t.pnl === 'number' && Number.isFinite(t.pnl) ? t.pnl : 0), 0);
+  const realizedPnL =
+    summary?.realizedPnL ?? finalizedClosed.reduce((acc, curr) => acc + curr.final_pnl!, 0);
   const combinedPnL = realizedPnL + unrealizedPnL;
-  const winRate = summary?.winRate ?? (closedRecords.length > 0
-    ? (closedRecords.filter((t) => t.outcome === 'TP').length / closedRecords.length) * 100
-    : null);
+  const winRate =
+    summary?.winRate ??
+    (finalizedClosed.length > 0
+      ? (finalizedClosed.filter((t) => t.outcome === 'TP').length / finalizedClosed.length) * 100
+      : null);
+  const netSummary = summary?.netAfterCosts;
 
   return (
     <div className="p-6 space-y-6">
@@ -313,8 +304,8 @@ export function PnLDashboard() {
           </p>
         </div>
 
-        <div className="p-4 bg-zinc-900/70 border border-zinc-800 rounded-lg">
-          <p className="label-micro text-zinc-500">Realized PnL ({closedRecords.length} Closed)</p>
+        <div className="p-4 bg-zinc-900/70 border border-zinc-800 rounded-lg tabular-nums">
+          <p className="label-micro text-zinc-500">Realized Gross PnL ({finalizedClosed.length} Finalized / {closedRecords.length} Closed)</p>
           <p className={`text-2xl font-black font-mono mt-1 ${realizedPnL >= 0 ? 'text-green-400' : 'text-red-400'}`}>
             {realizedPnL >= 0 ? '+' : ''}{realizedPnL.toFixed(2)}%
           </p>
@@ -323,8 +314,8 @@ export function PnLDashboard() {
           </p>
         </div>
 
-        <div className="p-4 bg-zinc-900/70 border border-zinc-800 rounded-lg">
-          <p className="label-micro text-zinc-500">Combined Net PnL</p>
+        <div className="p-4 bg-zinc-900/70 border border-zinc-800 rounded-lg tabular-nums">
+          <p className="label-micro text-zinc-500">Combined Gross PnL</p>
           <p className={`text-2xl font-black font-mono mt-1 ${combinedPnL >= 0 ? 'text-green-400' : 'text-red-400'}`}>
             {combinedPnL >= 0 ? '+' : ''}{combinedPnL.toFixed(2)}%
           </p>
@@ -333,37 +324,86 @@ export function PnLDashboard() {
           </p>
         </div>
 
-        <div className="p-4 bg-zinc-900/70 border border-zinc-800 rounded-lg">
+        <div className="p-4 bg-zinc-900/70 border border-zinc-800 rounded-lg tabular-nums">
           <p className="label-micro text-zinc-500">Closed Win Rate</p>
           <p className="text-2xl font-black font-mono text-white mt-1">
             {winRate !== null ? `${winRate.toFixed(1)}%` : '—'}
           </p>
           <p className="text-xs font-mono text-zinc-400 mt-1">
-            Avg Hold: {formatDurationMins(summary?.avgHoldMins)} • TP1 Hits: {summary?.tp1ReachedCount ?? 0}
+            Avg Hold: {formatDurationMins(summary?.avgHoldMins)} · TP1 Hits: {summary?.tp1ReachedCount ?? 0}
           </p>
         </div>
       </div>
 
-      {/* 2-Hour Freeze Banner */}
+      {/* Phase 2 Net-After-Costs & Accounting Coverage */}
+      {netSummary && (
+        <div className="px-4 py-3 bg-zinc-900/60 border border-zinc-800 rounded-lg flex flex-wrap items-center justify-between gap-4 text-xs font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-4 text-zinc-300">
+            <span className="text-zinc-400 uppercase tracking-wider text-[10px]">
+              Net After Costs
+            </span>
+            <span>
+              Coverage {(netSummary.coveragePct ?? 0).toFixed(1)}% ({netSummary.coveredTrades}/{netSummary.totalClosed ?? closedRecords.length})
+            </span>
+            <span className="text-zinc-600" aria-hidden="true">·</span>
+            <span>
+              Overall Net:{' '}
+              <strong className={netSummary.totalProfit >= 0 ? 'text-green-400' : 'text-red-400'}>
+                {netSummary.totalProfit >= 0 ? '+' : ''}{netSummary.totalProfit.toFixed(2)}%
+              </strong>
+              {' '}(WR {netSummary.winRate.toFixed(1)}%, PF {netSummary.profitFactor >= 999 ? '∞' : netSummary.profitFactor.toFixed(2)})
+            </span>
+            {netSummary.simulated && netSummary.simulated.coveredTrades > 0 && (
+              <>
+                <span className="text-zinc-600" aria-hidden="true">·</span>
+                <span>
+                  SIMULATED (N={netSummary.simulated.coveredTrades}):{' '}
+                  <strong className={netSummary.simulated.totalProfit >= 0 ? 'text-green-400' : 'text-red-400'}>
+                    {netSummary.simulated.totalProfit >= 0 ? '+' : ''}{netSummary.simulated.totalProfit.toFixed(2)}%
+                  </strong>
+                </span>
+              </>
+            )}
+            {netSummary.retroEstimate && netSummary.retroEstimate.coveredTrades > 0 && (
+              <>
+                <span className="text-zinc-600" aria-hidden="true">·</span>
+                <span className="text-amber-300">
+                  RETRO_ESTIMATE (N={netSummary.retroEstimate.coveredTrades}):{' '}
+                  <strong>
+                    {netSummary.retroEstimate.totalProfit >= 0 ? '+' : ''}{netSummary.retroEstimate.totalProfit.toFixed(2)}%
+                  </strong>
+                </span>
+              </>
+            )}
+          </div>
+          {(netSummary.incompleteFundingTrades > 0 || (summary?.provisionalCount ?? 0) > 0) && (
+            <span className="text-amber-300">
+              Provisional / Incomplete: {Math.max(netSummary.incompleteFundingTrades, summary?.provisionalCount ?? 0)} excluded from finalized net
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Stop-Out Cooldown Banner */}
       {frozenSymbols.length > 0 && (
         <div className="bg-amber-500/5 border border-amber-500/25 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
-              2-Hour Symbol Freeze Active ({frozenSymbols.length})
+              Stop-Out Cooldown Active ({frozenSymbols.length})
             </p>
             <p className="text-[10px] font-mono text-zinc-400">
-              Symbols with 2 similar trades are frozen from new entries for 2 hours
+              Symbols closing at a net loss, STOP_LOSS, or MANUAL_CLOSE enter a 2h (120m) cooldown from closure timestamp
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            {frozenSymbols.map((item) => {
+            {frozenSymbols.map((item, idx) => {
               const minsLeft = Math.max(1, Math.ceil((item.freezeUntil - Date.now()) / 60_000));
               const hours = Math.floor(minsLeft / 60);
               const mins = minsLeft % 60;
               const remainingLabel = hours > 0 ? `${hours}h ${mins}m` : `${mins}m`;
               return (
                 <span
-                  key={item.symbol}
+                  key={`${item.symbol}-${item.freezeUntil}-${idx}`}
                   className="text-[11px] font-mono px-2.5 py-1 rounded border border-amber-500/30 bg-zinc-900/80 text-amber-200"
                 >
                   {item.symbol} • {remainingLabel} left
@@ -381,7 +421,7 @@ export function PnLDashboard() {
             Active Dynamic Paper Positions ({openTrades.length})
           </h3>
           <span className="text-[10px] font-mono text-zinc-500">
-            Max 2 similar trades/symbol (2h freeze) • Auto-promotes SL to Breakeven at TP1 &amp; Trails at TP2
+            Max 1 open/symbol (120m loss/SL/manual cooldown • 8 open / 3 dir / 4 strat cap) • Auto-promotes SL to BE at TP1 &amp; Trails at TP2
           </span>
         </div>
 
@@ -602,7 +642,7 @@ export function PnLDashboard() {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs font-mono">
+            <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
               <thead>
                 <tr className="border-b border-zinc-800 text-[10px] uppercase tracking-wider text-zinc-500 bg-black/30">
                   <th className="py-2.5 px-4">Symbol / Side</th>
@@ -612,26 +652,30 @@ export function PnLDashboard() {
                   <th className="py-2.5 px-3">Peak / DD</th>
                   <th className="py-2.5 px-3">Hold</th>
                   <th className="py-2.5 px-3">Closed</th>
-                  <th className="py-2.5 px-4 text-right">Realized PnL</th>
+                  <th className="py-2.5 px-3 text-right">Gross PnL</th>
+                  <th className="py-2.5 px-4 text-right">Net PnL / Source</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60">
                 {filteredRecords.slice(0, 150).map((rec) => {
-                  const finalPnl = rec.final_pnl ?? 0;
+                  const hasFinalPnl = typeof rec.final_pnl === 'number' && Number.isFinite(rec.final_pnl);
+                  const hasNetPnl =
+                    typeof rec.final_pnl_net_pct === 'number' &&
+                    Number.isFinite(rec.final_pnl_net_pct) &&
+                    rec.funding_accounting_status !== 'INCOMPLETE';
+                  const isProvisional =
+                    !hasFinalPnl ||
+                    !hasNetPnl ||
+                    rec.funding_accounting_status === 'INCOMPLETE';
                   const exitReasonLabel =
                     (rec.exit_reason && EXIT_REASON_LABELS[rec.exit_reason]) || rec.outcome || 'CLOSED';
                   const closedTs = rec.closed_at || rec.timestamp;
+                  const sourceLabel = rec.cost_accounting_source || 'LEGACY';
                   return (
                     <tr key={rec.id} className="hover:bg-white/[0.02]">
                       <td className="py-2.5 px-4">
                         <div className="flex items-center gap-2">
-                          <span
-                            className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
-                              rec.type === 'LONG'
-                                ? 'bg-green-500/20 text-green-400'
-                                : 'bg-red-500/20 text-red-400'
-                            }`}
-                          >
+                          <span className={rec.type === 'LONG' ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
                             {rec.type}
                           </span>
                           <span className="font-bold text-white">{rec.symbol}</span>
@@ -642,27 +686,23 @@ export function PnLDashboard() {
                         <div className="text-[10px] text-zinc-600">Score {rec.score ?? '—'}</div>
                       </td>
                       <td className="py-2.5 px-3 text-zinc-300">
-                        {formatPrice(rec.price)} → {formatPrice(rec.exit_price ?? rec.currentPrice)}
+                        {formatPrice(rec.entry_price ?? rec.price)} → {rec.exit_price !== undefined ? formatPrice(rec.exit_price) : '—'}
                       </td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`inline-block text-[10px] font-bold px-2 py-0.5 rounded border ${
-                            rec.outcome === 'TP'
-                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                              : rec.outcome === 'SL'
-                                ? 'bg-red-500/15 text-red-300 border-red-500/30'
-                                : rec.outcome === 'EXPIRED'
-                                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                                  : 'bg-zinc-800 text-zinc-300 border-zinc-700'
-                          }`}
-                        >
-                          {exitReasonLabel}
-                        </span>
+                      <td className="py-2.5 px-3 text-zinc-300">
+                        {exitReasonLabel}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-400">
-                        <span className="text-emerald-400">+{(rec.peak_pnl ?? Math.max(0, finalPnl)).toFixed(2)}%</span>
+                        {typeof rec.peak_pnl === 'number' && Number.isFinite(rec.peak_pnl) ? (
+                          <span className="text-emerald-400">+{rec.peak_pnl.toFixed(2)}%</span>
+                        ) : (
+                          <span>—</span>
+                        )}
                         {' / '}
-                        <span className="text-red-400">{(rec.max_drawdown_pnl ?? Math.min(0, finalPnl)).toFixed(2)}%</span>
+                        {typeof rec.max_drawdown_pnl === 'number' && Number.isFinite(rec.max_drawdown_pnl) ? (
+                          <span className="text-red-400">{rec.max_drawdown_pnl.toFixed(2)}%</span>
+                        ) : (
+                          <span>—</span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-zinc-400">
                         <span className="inline-flex items-center gap-1">
@@ -676,11 +716,38 @@ export function PnLDashboard() {
                           : '—'}
                       </td>
                       <td
-                        className={`py-2.5 px-4 text-right font-bold ${
-                          finalPnl >= 0 ? 'text-green-400' : 'text-red-400'
+                        className={`py-2.5 px-3 text-right font-bold ${
+                          !hasFinalPnl
+                            ? 'text-amber-300'
+                            : rec.final_pnl! >= 0
+                              ? 'text-green-400'
+                              : 'text-red-400'
                         }`}
                       >
-                        {finalPnl >= 0 ? '+' : ''}{finalPnl.toFixed(2)}%
+                        {hasFinalPnl
+                          ? `${rec.final_pnl! >= 0 ? '+' : ''}${rec.final_pnl!.toFixed(2)}%`
+                          : 'NULL (Provisional)'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right">
+                        {hasNetPnl ? (
+                          <div className="flex flex-col items-end">
+                            <span className={`font-bold ${rec.final_pnl_net_pct! >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                              {rec.final_pnl_net_pct! >= 0 ? '+' : ''}{rec.final_pnl_net_pct!.toFixed(2)}%
+                            </span>
+                            <span className="text-[10px] text-zinc-500">
+                              {sourceLabel}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-end">
+                            <span className="text-amber-300 font-semibold">
+                              Provisional
+                            </span>
+                            <span className="text-[10px] text-zinc-500">
+                              {rec.funding_accounting_status || (isProvisional ? 'INCOMPLETE' : sourceLabel)}
+                            </span>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

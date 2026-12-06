@@ -13,6 +13,10 @@
     "parameter-backtest": "tsx scripts/parameter_backtest.ts",
     "deploy:railway": "deploy-railway.bat",
     "test:scanner": "vitest run src/lib/strategies/engine_v7_mtf.test.ts",
+    "test:postgres": "tsx scripts/run_postgres_integration.ts",
+    "report:rejections": "tsx scripts/report_rejected_signals.ts",
+    "backfill:funding": "tsx scripts/backfill_funding_incomplete.ts",
+    "reconcile:history": "tsx scripts/reconcile_historical_trades.ts",
     "lint:legacy": "tsc --noEmit",
     "check:scanner-only": "node scripts/check-scanner-only.mjs"
   },

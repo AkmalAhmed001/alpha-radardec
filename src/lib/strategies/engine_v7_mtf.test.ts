@@ -199,7 +199,9 @@ describe('Dynamic paper trade lifecycle & record tracking', () => {
   it('promotes TP1 to breakeven+ trailing SL and closes profitably on trailing pullback', () => {
     const t0 = baseSignal.timestamp;
     const opened = simulateTrade(baseSignal, t0);
-    expect(opened.positionSize).toBe(1.5);
+    expect(opened.positionSize).toBe(1.0);
+    expect(opened.score_size_multiplier).toBe(1.5);
+    expect(simulateTrade(baseSignal, t0, { positionSizeMode: 'SCORE' }).positionSize).toBe(1.5);
     expect(opened.risk?.initial_stop_loss).toBe(97);
     expect(opened.lifecycle?.status).toBe('OPEN');
 
@@ -272,6 +274,7 @@ describe('Optimized multi-factor Funding Squeeze strategy', () => {
     expect(res.signal!.indicators.basis_pct).toBe(-0.06);
     expect(res.signal!.indicators.oi_velocity).toBe(0.045);
     expect(res.signal!.indicators.settlement_mins).toBe(45);
+    expect(res.signal!.reason).not.toContain('RSI=');
   });
 
   it('blocks signals failing Mark-Index basis alignment or Open Interest crowding gates', () => {
@@ -318,7 +321,7 @@ describe('Optimized multi-factor Funding Squeeze strategy', () => {
     expect(outsideWindow.status).toBe('NO_SIGNAL');
     expect(outsideWindow.gateStage).toBe('SETTLEMENT_WINDOW');
 
-    // Runaway 4h downtrend + crashing 1h RSI should block LONG squeeze
+    // Runaway 4h downtrend + 1h bearish acceleration should block LONG squeeze
     const fallingMacro: Kline[] = Array.from({ length: 200 }, (_, i) => {
       const close = 300 - i * 1.1;
       return {

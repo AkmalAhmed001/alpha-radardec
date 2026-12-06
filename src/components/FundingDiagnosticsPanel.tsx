@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, Clock } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { fetchApiJson } from '../lib/apiFetch';
 
 type FundingPresetId = 'strict_sniper' | 'balanced' | 'pre_settlement';
 
@@ -13,8 +14,6 @@ interface FundingPresetConfig {
   maxMinutesToSettlement: number | null;
   minOiVelocity: number;
   requireMtfExhaustion: boolean;
-  maxRsiForLong: number;
-  minRsiForShort: number;
   maxVwapDistPct: number;
   minVolumeMult: number;
   minConfidence: number;
@@ -59,7 +58,6 @@ const GATE_STAGE_LABELS: Record<string, string> = {
   MTF_REGIME: '1h/4h Regime',
   OI_CROWDING: 'OI Velocity',
   CANDLE_TRIGGER: '15m Candle',
-  RSI_EXTREME: 'RSI Gate',
   VWAP_DIST: 'VWAP Dist',
   VOLUME: 'RVOL20',
   CONFIDENCE: 'Confidence',
@@ -91,16 +89,18 @@ export function FundingDiagnosticsPanel() {
     try {
       const token = await getToken();
       if (!token) return;
-      const res = await fetch('/api/strategies/funding/diagnostics', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        setErrorMsg(err?.error || 'Unable to load funding strategy diagnostics.');
+      const res = await fetchApiJson<FundingDiagnosticsResponse>(
+        '/api/strategies/funding/diagnostics',
+        { headers: { Authorization: `Bearer ${token}` } },
+        { maxRetries: 3, baseDelayMs: 1200 }
+      );
+      if (!res.ok || !res.data) {
+        if (!res.transientBoot) {
+          setErrorMsg(res.error || 'Unable to load funding strategy diagnostics.');
+        }
         return;
       }
-      const payload = (await res.json()) as FundingDiagnosticsResponse;
-      setData(payload);
+      setData(res.data);
       setErrorMsg(null);
     } catch {
       setErrorMsg('Network error loading funding diagnostics.');
@@ -123,18 +123,22 @@ export function FundingDiagnosticsPanel() {
     try {
       const token = await getToken();
       if (!token) return;
-      const res = await fetch('/api/strategies/funding/preset', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
+      const res = await fetchApiJson<any>(
+        '/api/strategies/funding/preset',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ presetId }),
         },
-        body: JSON.stringify({ presetId }),
-      });
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setErrorMsg(payload?.error || 'Failed to update funding preset.');
+        { maxRetries: 2, baseDelayMs: 1000 }
+      );
+      if (!res.ok || !res.data) {
+        setErrorMsg(res.error || 'Failed to update funding preset.');
       } else {
+        const payload = res.data;
         setData((prev) =>
           prev
             ? {
@@ -181,10 +185,9 @@ export function FundingDiagnosticsPanel() {
     { key: 'OI_CROWDING', label: 'Low OI Velocity', count: breakdown.OI_CROWDING ?? 0 },
     {
       key: 'TECHNICALS',
-      label: 'Candle / RSI / Vol',
+      label: 'Candle / VWAP / Vol',
       count:
         (breakdown.CANDLE_TRIGGER ?? 0) +
-        (breakdown.RSI_EXTREME ?? 0) +
         (breakdown.VWAP_DIST ?? 0) +
         (breakdown.VOLUME ?? 0) +
         (breakdown.CONFIDENCE ?? 0),
@@ -283,9 +286,9 @@ export function FundingDiagnosticsPanel() {
               </p>
             </div>
             <div>
-              <p className="text-[11px] text-zinc-500">RSI (L / S)</p>
+              <p className="text-[11px] text-zinc-500">Max VWAP Dist</p>
               <p className="font-mono tabular-nums font-semibold text-sm text-white mt-0.5">
-                ≤{activeConfig.maxRsiForLong} / ≥{activeConfig.minRsiForShort}
+                ≤ {activeConfig.maxVwapDistPct.toFixed(1)}%
               </p>
             </div>
             <div>
@@ -360,11 +363,11 @@ export function FundingDiagnosticsPanel() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60">
-                {candidates.map((row) => {
+                {candidates.map((row, idx) => {
                   const isSignal = row.status === 'SIGNAL';
                   const stageLabel = GATE_STAGE_LABELS[row.gateStage] || row.gateStage;
                   return (
-                    <tr key={row.symbol} className="hover:bg-white/[0.02] h-10">
+                    <tr key={`${row.symbol}-${idx}`} className="hover:bg-white/[0.02] h-10">
                       <td className="py-2 px-5 font-mono font-semibold text-white whitespace-nowrap">
                         {row.symbol}
                       </td>
