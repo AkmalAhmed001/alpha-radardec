@@ -14,6 +14,7 @@ POLICY_NAME="AlphaRadarDeployPolicy"
 OIDC_URL="https://token.actions.githubusercontent.com"
 OIDC_PROVIDER_ARN="arn:aws:iam::${ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
 EXPECTED_SUBJECT="repo:AkmalAhmed001/alpha-radardec:ref:refs/heads/main"
+IMMUTABLE_SUBJECT="repo:AkmalAhmed001@183246976/alpha-radardec@1481642266:ref:refs/heads/main"
 
 if ! command -v aws >/dev/null 2>&1; then
   echo "ERROR: AWS CLI is required. Run this script in AWS CloudShell or install AWS CLI v2." >&2
@@ -64,7 +65,10 @@ cat > "$TMP_DIR/trust-policy.json" <<EOF
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "$EXPECTED_SUBJECT"
+          "token.actions.githubusercontent.com:sub": [
+            "$IMMUTABLE_SUBJECT",
+            "$EXPECTED_SUBJECT"
+          ]
         }
       }
     }
@@ -95,6 +99,7 @@ cat > "$TMP_DIR/permissions-policy.json" <<EOF
         "cloudformation:ListStackResources",
         "cloudformation:ListChangeSets",
         "cloudformation:GetTemplate",
+        "cloudformation:GetTemplateSummary",
         "cloudformation:ValidateTemplate",
 
         "ec2:CreateVpc",

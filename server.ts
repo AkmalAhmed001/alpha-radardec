@@ -46,6 +46,7 @@ import {
   recordRejectedSignal,
   recordSuppressedSignal,
   resetPhase1DbCapabilityCache,
+  detectPhase1DbCapabilities,
 } from './src/lib/persistence';
 import { ensureDatabaseSchema } from './src/db/bootstrap.ts';
 import { closePool } from './src/db/index.ts';
@@ -1426,11 +1427,16 @@ async function startServer() {
   }
 
   const schemaBoot = await ensureDatabaseSchema();
+  resetPhase1DbCapabilityCache();
+  const dbCaps = await detectPhase1DbCapabilities();
   if (schemaBoot.ok) {
-    resetPhase1DbCapabilityCache();
-    console.log('[BOOT] PostgreSQL schema verified/initialized.');
+    console.log(
+      `[BOOT] PostgreSQL schema verified/initialized (activePhase1=${dbCaps.activeHasPhase1Cols}, signalsPhase1=${dbCaps.signalsHasPhase1Cols}, costSource=${dbCaps.signalsHasCostSourceCol}, rejectedTable=${dbCaps.hasRejectedSignalsTable}, suppressedTable=${dbCaps.hasSuppressedSignalsTable}).`
+    );
   } else {
-    console.warn('[BOOT] Could not verify/initialize PostgreSQL schema:', schemaBoot.error);
+    console.warn(
+      `[BOOT] PostgreSQL schema partially initialized (${schemaBoot.error}); capabilities=(activePhase1=${dbCaps.activeHasPhase1Cols}, signalsPhase1=${dbCaps.signalsHasPhase1Cols}, costSource=${dbCaps.signalsHasCostSourceCol}, rejectedTable=${dbCaps.hasRejectedSignalsTable}, suppressedTable=${dbCaps.hasSuppressedSignalsTable}).`
+    );
   }
 
   try {
