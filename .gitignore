@@ -29,6 +29,7 @@ data.db
 
 # Logs
 *.log
+aws-logs-archive/
 
 # Temporary files
 *.tmp

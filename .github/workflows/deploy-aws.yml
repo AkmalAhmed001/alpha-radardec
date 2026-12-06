@@ -1,6 +1,7 @@
 name: Deploy Alpha Radar V7.0 to AWS
 
 on:
+  workflow_dispatch:
   workflow_run:
     workflows: ["Alpha Radar V7.0 CI"]
     types: [completed]
@@ -16,22 +17,23 @@ concurrency:
 
 jobs:
   deploy:
-    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       AWS_REGION: ap-southeast-2
       AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-      STACK_NAME: alpha-radar-v7
+      STACK_NAME: ${{ vars.AWS_STACK_NAME || 'alpha-radar-v7' }}
       ALLOWED_CLIENT_CIDR: ${{ vars.ALPHA_RADAR_ALLOWED_CLIENT_CIDR }}
       CERTIFICATE_ARN: ${{ vars.ALPHA_RADAR_CERTIFICATE_ARN || '' }}
       DOMAIN_NAME: ${{ vars.ALPHA_RADAR_DASHBOARD_DOMAIN || '' }}
       HOSTED_ZONE_ID: ${{ vars.ALPHA_RADAR_HOSTED_ZONE_ID || '' }}
+      SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
     steps:
       - name: Checkout verified main commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.SOURCE_COMMIT }}
 
       - name: Validate AWS deployment configuration
         shell: bash
@@ -93,6 +95,7 @@ jobs:
             echo "ecr_uri=$(output_value EcrRepositoryUri)"
             echo "cluster=$(output_value EcsClusterName)"
             echo "service=$(output_value EcsServiceName)"
+            echo "log_group=$(output_value LogGroupName)"
             echo "url=$(output_value LoadBalancerUrl)"
           } >> "$GITHUB_OUTPUT"
 
@@ -106,7 +109,7 @@ jobs:
 
       - name: Build and publish immutable image
         env:
-          IMAGE_URI: ${{ steps.stack.outputs.ecr_uri }}:git-${{ github.event.workflow_run.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          IMAGE_URI: ${{ steps.stack.outputs.ecr_uri }}:git-${{ env.SOURCE_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           docker build --pull -t "$IMAGE_URI" .
           docker push "$IMAGE_URI"
@@ -114,7 +117,7 @@ jobs:
       - name: Update ECS task definition to the verified image
         env:
           ECR_URI: ${{ steps.stack.outputs.ecr_uri }}
-          IMAGE_TAG: git-${{ github.event.workflow_run.head_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          IMAGE_TAG: git-${{ env.SOURCE_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
           ECS_CLUSTER: ${{ steps.stack.outputs.cluster }}
           ECS_SERVICE: ${{ steps.stack.outputs.service }}
         run: |
@@ -153,15 +156,17 @@ jobs:
 
       - name: Publish deployment summary
         env:
-          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
           DEPLOY_URL: ${{ steps.stack.outputs.url }}
+          LOG_GROUP: ${{ steps.stack.outputs.log_group }}
         run: |
           {
             echo "## Alpha Radar V7.0 deployment"
             echo ""
-            echo "- Repository: AkmalAhmed001/alpha-radar-remix-29-may"
+            echo "- Repository: AkmalAhmed001/alpha-radardec"
+            echo "- Stack: $STACK_NAME"
             echo "- Source commit: $SOURCE_COMMIT"
             echo "- Mode: scanner-only; exchange order execution disabled"
             echo "- URL: $DEPLOY_URL"
+            echo "- CloudWatch Logs: $LOG_GROUP"
             echo "- Region: $AWS_REGION"
           } >> "$GITHUB_STEP_SUMMARY"

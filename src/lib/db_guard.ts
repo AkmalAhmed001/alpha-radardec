@@ -12,9 +12,9 @@ export function assertSafeTestDatabase(testUrlStr: string): void {
     throw new Error('SECURITY REFUSAL: TEST_DATABASE_URL cannot target a Cloud SQL unix socket.');
   }
 
-  const prodHost = (process.env.SQL_HOST || '').trim().toLowerCase();
-  const prodDb = (process.env.SQL_DB_NAME || '').trim().toLowerCase();
-  const prodUser = (process.env.SQL_USER || '').trim().toLowerCase();
+  const prodHost = (process.env.DB_HOST || process.env.SQL_HOST || '').trim().toLowerCase();
+  const prodDb = (process.env.DB_NAME || process.env.SQL_DB_NAME || '').trim().toLowerCase();
+  const prodUser = (process.env.DB_USER || process.env.SQL_USER || '').trim().toLowerCase();
 
   // Guard 1: Direct substring match against production host/socket
   if (prodHost && raw.includes(prodHost)) {

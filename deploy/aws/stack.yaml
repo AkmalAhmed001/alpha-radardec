@@ -277,9 +277,11 @@ Resources:
 
   LogGroup:
     Type: AWS::Logs::LogGroup
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: !Sub "/ecs/${AWS::StackName}"
-      RetentionInDays: 14
+      RetentionInDays: 30
 
   TaskExecutionRole:
     Type: AWS::IAM::Role
@@ -349,6 +351,8 @@ Resources:
               Value: radar_admin
             - Name: DATABASE_SSL
               Value: "true"
+            - Name: RDS_CA_BUNDLE
+              Value: /app/rds-global-bundle.pem
             - Name: DB_POOL_MAX
               Value: "10"
           Secrets:
@@ -491,6 +495,9 @@ Outputs:
   ApiSecretArn:
     Description: API key stored in Secrets Manager
     Value: !Ref ApiSecret
+  LogGroupName:
+    Description: CloudWatch Logs group for ECS application logs (retained on stack deletion)
+    Value: !Ref LogGroup
   LoadBalancerUrl:
     Description: Dashboard URL; HTTPS uses the configured custom domain and Route 53 alias.
     Value: !If [HasCertificate, !Sub "https://${DashboardDomainName}", !Sub "http://${LoadBalancer.DNSName}"]
