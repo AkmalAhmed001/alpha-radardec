@@ -35,8 +35,10 @@ jobs:
       - name: Type-check deployed scanner
         run: npm run lint
 
-      - name: Validate AWS bootstrap script syntax
-        run: bash -n deploy/aws/bootstrap-github-oidc.sh
+      - name: Validate AWS shell scripts syntax
+        run: |
+          bash -n deploy/aws/bootstrap-github-oidc.sh
+          bash -n deploy/aws/shutdown-old-alpha.sh
 
       - name: Validate AWS CloudFormation template
         run: |
@@ -46,8 +48,10 @@ jobs:
       - name: Build dashboard and API
         run: npm run build
 
-      - name: Test V7.0 scanner safeguards
-        run: npm run test:scanner
+      - name: Test V7.0 scanner, Phase 1, and DB config safeguards
+        run: |
+          npm run test:scanner
+          npx vitest run src/lib/phase1.test.ts src/db/index.test.ts
 
       - name: Enforce scanner-only runtime
         run: npm run check:scanner-only

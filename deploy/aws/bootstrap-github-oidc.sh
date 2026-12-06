@@ -13,7 +13,7 @@ ROLE_NAME="GitHubActionsDeployRole"
 POLICY_NAME="AlphaRadarDeployPolicy"
 OIDC_URL="https://token.actions.githubusercontent.com"
 OIDC_PROVIDER_ARN="arn:aws:iam::${ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
-EXPECTED_SUBJECT="repo:AkmalAhmed001/alpha-radar-remix-29-may:ref:refs/heads/main"
+EXPECTED_SUBJECT="repo:AkmalAhmed001/alpha-radardec:ref:refs/heads/main"
 
 if ! command -v aws >/dev/null 2>&1; then
   echo "ERROR: AWS CLI is required. Run this script in AWS CloudShell or install AWS CLI v2." >&2

@@ -12,3 +12,4 @@ npm-debug.log*
 alpha-radar-core
 alpha-radar-dist
 replit.nix
+aws-logs-archive

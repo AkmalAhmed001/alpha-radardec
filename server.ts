@@ -45,7 +45,10 @@ import {
   closePaperTradeAtomically,
   recordRejectedSignal,
   recordSuppressedSignal,
+  resetPhase1DbCapabilityCache,
 } from './src/lib/persistence';
+import { ensureDatabaseSchema } from './src/db/bootstrap.ts';
+import { closePool } from './src/db/index.ts';
 import {
   simulateTrade,
   markPaperTradeToMarket,
@@ -796,7 +799,7 @@ async function runTasks() {
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.set('trust proxy', 1);
 
@@ -1422,6 +1425,14 @@ async function startServer() {
     });
   }
 
+  const schemaBoot = await ensureDatabaseSchema();
+  if (schemaBoot.ok) {
+    resetPhase1DbCapabilityCache();
+    console.log('[BOOT] PostgreSQL schema verified/initialized.');
+  } else {
+    console.warn('[BOOT] Could not verify/initialize PostgreSQL schema:', schemaBoot.error);
+  }
+
   try {
     const [seededSignals, seededCycle] = await Promise.all([
       getLatestScannerSignals(100),
@@ -1439,19 +1450,50 @@ async function startServer() {
   }
 
   console.log('[SAFETY] SCANNER_ONLY is permanently enabled in this deployment; live orders are disabled.');
-  app.listen(PORT, '0.0.0.0', () => {
+  let scanTimer: NodeJS.Timeout | undefined;
+  let paperMonitorTimer: NodeJS.Timeout | undefined;
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT}`);
     void runTasks().catch((error) => console.error('[SCANNER] Initial scan failed:', error));
-    setInterval(() => {
+    scanTimer = setInterval(() => {
       void runTasks().catch((error) => console.error('[SCANNER] Scheduled scan failed:', error));
     }, SCAN_INTERVAL_MS);
-    setInterval(() => {
+    paperMonitorTimer = setInterval(() => {
       if (isScanRunning || EMERGENCY_SYSTEM_HALT) return;
       void syncPaperTradesState(undefined, Date.now(), false).catch((error) =>
         console.error('[PAPER] Background paper monitor failed:', error)
       );
     }, PAPER_MONITOR_INTERVAL_MS);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signalName: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[SHUTDOWN] Received ${signalName}; stopping scanner timers and draining connections.`);
+    if (scanTimer) clearInterval(scanTimer);
+    if (paperMonitorTimer) clearInterval(paperMonitorTimer);
+
+    const forceTimer = setTimeout(() => {
+      console.warn('[SHUTDOWN] Graceful shutdown timed out; forcing exit.');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    server.close(async () => {
+      try {
+        await closePool();
+        console.log('[SHUTDOWN] HTTP server and PostgreSQL pool closed cleanly.');
+        process.exit(0);
+      } catch (closeErr: any) {
+        console.error('[SHUTDOWN] Error closing PostgreSQL pool:', closeErr?.message || closeErr);
+        process.exit(1);
+      }
+    });
+  };
+
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer().catch((error: any) => {
