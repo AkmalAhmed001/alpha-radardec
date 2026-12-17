@@ -112,6 +112,9 @@ const REQUIRED_CANDLES = 200;
 const MIN_QUOTE_VOLUME_USD = Number(process.env.MIN_QUOTE_VOLUME_USD) || 5_000_000;
 // This deployment is intentionally scanner-only. No env var may enable order execution.
 const SCANNER_ONLY = true;
+// Funding Squeeze (funding-squeeze-v1) disabled by default after 12-day live audit (-84.27% gross / -52.01% net, 56% SL).
+// Set ENABLE_FUNDING_SQUEEZE=true only if re-evaluating a redesigned version.
+const ENABLE_FUNDING_SQUEEZE = process.env.ENABLE_FUNDING_SQUEEZE === 'true';
 const scanLimit = pLimit(8);
 const klineFetchLimit = pLimit(6);
 const paperSyncMutex = new Mutex();
@@ -624,26 +627,31 @@ async function runTasks() {
             const premium = premiumMap.get(symbol);
             const prevRate = prevFundingRatesSnapshot.get(symbol);
             let oiVelocity: number | null | undefined = undefined;
-            if (premium && isFundingPreScreenCandidate(premium.fundingRate, ticker, presetInUse)) {
+            if (
+              ENABLE_FUNDING_SQUEEZE &&
+              premium &&
+              isFundingPreScreenCandidate(premium.fundingRate, ticker, presetInUse)
+            ) {
               const oiSnap = await fetchSelectiveOpenInterestVelocity(symbol);
               oiVelocity = oiSnap ? oiSnap.oiVelocity4h : null;
             }
 
-            const fundingResult = premium
-              ? evaluateFundingSqueeze(symbol, klines15m, ticker, premium.fundingRate, prevRate, {
-                  klines1h,
-                  klines4h,
-                  markPrice: premium.markPrice,
-                  indexPrice: premium.indexPrice,
-                  basisPct: premium.basisPct,
-                  minutesToSettlement: premium.minutesToSettlement,
-                  oiVelocity,
-                  preset: presetInUse,
-                })
-              : null;
+            const fundingResult =
+              ENABLE_FUNDING_SQUEEZE && premium
+                ? evaluateFundingSqueeze(symbol, klines15m, ticker, premium.fundingRate, prevRate, {
+                    klines1h,
+                    klines4h,
+                    markPrice: premium.markPrice,
+                    indexPrice: premium.indexPrice,
+                    basisPct: premium.basisPct,
+                    minutesToSettlement: premium.minutesToSettlement,
+                    oiVelocity,
+                    preset: presetInUse,
+                  })
+                : null;
 
             const fundingDiag: FundingExtremeCandidate | null =
-              premium && fundingResult
+              ENABLE_FUNDING_SQUEEZE && premium && fundingResult
                 ? {
                     symbol,
                     side:
@@ -664,7 +672,7 @@ async function runTasks() {
             if (v7Result.signal) candidates.push(v7Result.signal);
             if (squeezeBreakoutResult.signal) candidates.push(squeezeBreakoutResult.signal);
             if (meanReversalSignal) candidates.push(meanReversalSignal);
-            if (fundingResult?.signal) candidates.push(fundingResult.signal);
+            if (ENABLE_FUNDING_SQUEEZE && fundingResult?.signal) candidates.push(fundingResult.signal);
             candidates.sort((a, b) => b.score - a.score);
             const bestSignal = candidates[0] ?? null;
             const suppressedCandidates = candidates.slice(1);
@@ -688,7 +696,7 @@ async function runTasks() {
                   v7: v7Result.status,
                   squeezeBreakout: squeezeBreakoutResult.status,
                   meanReversal: meanReversalSignal ? 'SIGNAL' : 'NO_SIGNAL',
-                  fundingSqueeze: fundingResult?.status ?? 'SKIPPED',
+                  fundingSqueeze: ENABLE_FUNDING_SQUEEZE ? (fundingResult?.status ?? 'SKIPPED') : 'DISABLED',
                 },
               },
               signal: bestSignal,

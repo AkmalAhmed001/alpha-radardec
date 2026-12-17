@@ -1605,4 +1605,50 @@ describe('Phase 1 — 30 Comprehensive Verification Checks', () => {
     expect(report.anomalyCounts.STALE_ENTRY_RISK_METRICS).toBe(1);
     expect(report.anomalyCounts.DUPLICATE_OPEN_SYMBOLS).toBe(1);
   });
+
+  it('[34] blocks same-bar re-admission when deterministic signal ID was already closed as TP', async () => {
+    const sig = makeSignal({
+      id: 'POWERUSDT-squeeze-breakout-v1-15m-1796875200000',
+      symbol: 'POWERUSDT',
+      strategy: 'squeeze-breakout-v1',
+    });
+
+    const closedTpTrade = makeSignal({
+      id: `${sig.id}-paper`,
+      sourceSignalId: sig.id,
+      symbol: 'POWERUSDT',
+      strategy: 'squeeze-breakout-v1',
+      outcome: 'TP',
+      exit_reason: 'TRAILING_TP',
+      final_pnl: 5.39,
+      closed_at: Date.now() - 60_000,
+    });
+
+    // 1) Driver using indexed hasClosedSignalId lookup
+    const driverWithPkCheck: AdmissionTransactionDriver = {
+      acquireLock: async () => {},
+      getOpenSignals: async () => [],
+      getRecentClosedSignals: async () => [],
+      hasClosedSignalId: async (ids) => ids.includes(closedTpTrade.id),
+      insertActiveSignal: async () => {
+        throw new Error('should not insert duplicate closed signal');
+      },
+    };
+    const resPk = await runAtomicAdmissionWithDriver(driverWithPkCheck, () => simulateTrade(sig), sig);
+    expect(resPk.admitted).toBe(false);
+    expect(resPk.reason).toBe('DUPLICATE_SIGNAL_ID');
+
+    // 2) Fallback when driver does not implement hasClosedSignalId
+    const driverFallback: AdmissionTransactionDriver = {
+      acquireLock: async () => {},
+      getOpenSignals: async () => [],
+      getRecentClosedSignals: async () => [closedTpTrade],
+      insertActiveSignal: async () => {
+        throw new Error('should not insert duplicate closed signal');
+      },
+    };
+    const resFallback = await runAtomicAdmissionWithDriver(driverFallback, () => simulateTrade(sig), sig);
+    expect(resFallback.admitted).toBe(false);
+    expect(resFallback.reason).toBe('DUPLICATE_SIGNAL_ID');
+  });
 });
