@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { count, desc, eq, gte, isNotNull, lt, and, notInArray, sql } from 'drizzle-orm';
+import { count, desc, eq, gte, inArray, isNotNull, lt, and, notInArray, sql } from 'drizzle-orm';
 import { Signal } from '../types';
 import { db, createPool } from '../db/index.ts';
 import {
@@ -278,6 +278,7 @@ export interface AdmissionTransactionDriver {
   acquireLock: (lockKey: string) => Promise<void>;
   getOpenSignals: () => Promise<Signal[]>;
   getRecentClosedSignals: (sinceTs: number) => Promise<Signal[]>;
+  hasClosedSignalId?: (ids: string[]) => Promise<boolean>;
   insertActiveSignal: (trade: Signal) => Promise<void>;
 }
 
@@ -299,7 +300,11 @@ export async function runAtomicAdmissionWithDriver(
   await driver.acquireLock(`paper_admission_${normSym}`);
   const openTrades = await driver.getOpenSignals();
 
-  if (openTrades.some((t) => t.id === candidate.id || t.id === `${candidate.id}-paper` || t.sourceSignalId === candidate.id)) {
+  const candidateIds = Array.from(
+    new Set([candidate.id, `${candidate.id}-paper`].filter((id): id is string => Boolean(id)))
+  );
+
+  if (openTrades.some((t) => candidateIds.includes(t.id) || t.sourceSignalId === candidate.id)) {
     return {
       admitted: false,
       reason: 'DUPLICATE_SIGNAL_ID',
@@ -309,6 +314,18 @@ export async function runAtomicAdmissionWithDriver(
   }
 
   const recentClosed = await driver.getRecentClosedSignals(now - cooldownMs);
+  const alreadyClosedSameId = driver.hasClosedSignalId
+    ? await driver.hasClosedSignalId(candidateIds)
+    : recentClosed.some((t) => candidateIds.includes(t.id) || t.sourceSignalId === candidate.id);
+  if (alreadyClosedSameId) {
+    return {
+      admitted: false,
+      reason: 'DUPLICATE_SIGNAL_ID',
+      detail: `${normSym}: signal ${candidate.id} was already closed on this bar`,
+      openTradesAfter: openTrades,
+    };
+  }
+
   const symbolElig = evaluateSymbolTradeEligibility(
     normSym,
     openTrades,
@@ -412,6 +429,15 @@ export async function admitPaperTradeAtomically(
               .map((r) => safeParseSignal(r.metrics))
               .filter((s): s is Signal => s !== null)
               .filter((s) => (s.closed_at ?? s.timestamp ?? 0) >= sinceTs);
+          },
+          hasClosedSignalId: async (ids: string[]) => {
+            if (ids.length === 0) return false;
+            const rows = await tx
+              .select({ id: signalsTable.id })
+              .from(signalsTable)
+              .where(inArray(signalsTable.id, ids))
+              .limit(1);
+            return rows.length > 0;
           },
           insertActiveSignal: async (trade: Signal) => {
             if (caps.activeHasPhase1Cols) {
