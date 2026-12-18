@@ -54,72 +54,83 @@ export const FUNDING_PRESETS: Record<FundingPresetId, FundingPresetConfig> = {
     id: 'strict_sniper',
     label: 'Strict Sniper',
     description:
-      'Default high-win-rate profile requiring deep funding skew, aligned Mark-Index basis, +2% 4h OI crowding, and 1h/4h exhaustion.',
-    extremeShortFundingThreshold: -0.0006, // -0.06% per 8h
-    extremeLongFundingThreshold: 0.0006,   // +0.06% per 8h
-    minAbsFundingRate: 0.0006,
+      'Default high-selectivity profile requiring deep funding skew, aligned Mark-Index basis, +2% 4h OI crowding, $20M+ liquidity, 4% max natural stop, and confirmed reversal turn.',
+    extremeShortFundingThreshold: -0.00075, // -0.075% per 8h
+    extremeLongFundingThreshold: 0.00075,   // +0.075% per 8h
+    minAbsFundingRate: 0.00075,
     minBasisAbsPct: 0.03,
     maxMinutesToSettlement: null,
     minOiVelocity: 0.02, // +2.0% 4h OI buildup
     requireMtfExhaustion: true,
     maxVwapDistPct: 5.5,
-    minVolumeMult: 1.5,
-    minConfidence: 72,
-    slAtrMult: 2.0,
-    tp1AtrMult: 1.6,
-    tp2AtrMult: 3.2,
-    tp3AtrMult: 5.0,
-    minQuoteVolumeUsd: 5_000_000,
+    minVolumeMult: 1.65,
+    minConfidence: 76,
+    slAtrMult: 1.8,
+    tp1AtrMult: 1.8,
+    tp2AtrMult: 3.4,
+    tp3AtrMult: 5.2,
+    minQuoteVolumeUsd: 20_000_000,
     vwapPeriodBars: 96,
   },
   balanced: {
     id: 'balanced',
     label: 'Balanced Institutional',
     description:
-      'Moderate funding and OI crowding thresholds capturing wider multi-session squeeze rotations while keeping MTF protections.',
-    extremeShortFundingThreshold: -0.00045,
-    extremeLongFundingThreshold: 0.00045,
-    minAbsFundingRate: 0.00045,
-    minBasisAbsPct: 0.015,
+      'Moderate funding and OI crowding thresholds with $20M+ liquidity, 4% stop cap, and MTF protections.',
+    extremeShortFundingThreshold: -0.00055,
+    extremeLongFundingThreshold: 0.00055,
+    minAbsFundingRate: 0.00055,
+    minBasisAbsPct: 0.02,
     maxMinutesToSettlement: null,
-    minOiVelocity: 0.005, // +0.5% 4h OI buildup
+    minOiVelocity: 0.01, // +1.0% 4h OI buildup
     requireMtfExhaustion: true,
-    maxVwapDistPct: 7.0,
-    minVolumeMult: 1.35,
-    minConfidence: 65,
-    slAtrMult: 2.2,
-    tp1AtrMult: 1.8,
+    maxVwapDistPct: 5.5,
+    minVolumeMult: 1.45,
+    minConfidence: 70,
+    slAtrMult: 1.9,
+    tp1AtrMult: 1.9,
     tp2AtrMult: 3.5,
     tp3AtrMult: 5.5,
-    minQuoteVolumeUsd: 5_000_000,
+    minQuoteVolumeUsd: 20_000_000,
     vwapPeriodBars: 96,
   },
   pre_settlement: {
     id: 'pre_settlement',
     label: 'Pre-Settlement Burst',
     description:
-      'Focuses strictly on the final 150 minutes before the 8h funding payout when carry traders rush to unwind.',
-    extremeShortFundingThreshold: -0.0005,
-    extremeLongFundingThreshold: 0.0005,
-    minAbsFundingRate: 0.0005,
+      'Focuses strictly on the final 150 minutes before the 8h funding payout on $20M+ liquid pairs.',
+    extremeShortFundingThreshold: -0.0006,
+    extremeLongFundingThreshold: 0.0006,
+    minAbsFundingRate: 0.0006,
     minBasisAbsPct: 0.025,
     maxMinutesToSettlement: 150,
-    minOiVelocity: 0.01,
+    minOiVelocity: 0.015,
     requireMtfExhaustion: true,
-    maxVwapDistPct: 6.5,
-    minVolumeMult: 1.4,
-    minConfidence: 68,
-    slAtrMult: 2.0,
-    tp1AtrMult: 1.7,
+    maxVwapDistPct: 5.0,
+    minVolumeMult: 1.5,
+    minConfidence: 72,
+    slAtrMult: 1.8,
+    tp1AtrMult: 1.8,
     tp2AtrMult: 3.4,
     tp3AtrMult: 5.2,
-    minQuoteVolumeUsd: 5_000_000,
+    minQuoteVolumeUsd: 20_000_000,
     vwapPeriodBars: 96,
   },
 };
 
 export const DEFAULT_FUNDING_PRESET: FundingPresetId = 'strict_sniper';
 export const FUNDING_CONFIG = FUNDING_PRESETS.strict_sniper;
+export const DEFAULT_FUNDING_MAX_NATURAL_STOP_PCT = 4.0;
+
+export function resolveFundingMaxNaturalStopPct(
+  override?: number,
+  env: Record<string, string | undefined> = process.env
+): number {
+  const envVal = env.FUNDING_MAX_STOP_PCT?.trim();
+  const raw = override ?? (envVal ? Number(envVal) : NaN);
+  if (Number.isFinite(raw) && raw >= 0) return raw;
+  return DEFAULT_FUNDING_MAX_NATURAL_STOP_PCT;
+}
 
 export function resolveFundingPreset(preset?: FundingPresetId | FundingPresetConfig): FundingPresetConfig {
   if (!preset) return FUNDING_PRESETS[DEFAULT_FUNDING_PRESET];
@@ -136,11 +147,13 @@ export type FundingGateStage =
   | 'SETTLEMENT_WINDOW'
   | 'BASIS_MISMATCH'
   | 'MTF_REGIME'
+  | 'BTC_REGIME'
   | 'OI_CROWDING'
   | 'CANDLE_TRIGGER'
   | 'VWAP_DIST'
   | 'VOLUME'
   | 'CONFIDENCE'
+  | 'STOP_TOO_WIDE'
   | 'QUALIFIED';
 
 export interface FundingEvaluationContext {
@@ -153,6 +166,8 @@ export interface FundingEvaluationContext {
   oiVelocity?: number | null;
   preset?: FundingPresetId | FundingPresetConfig;
   flags?: Partial<Phase2Flags>;
+  btcTrend?: 'LONG' | 'SHORT' | 'NEUTRAL';
+  maxNaturalStopPct?: number;
 }
 
 export interface FundingEvaluation {
@@ -367,6 +382,25 @@ export function evaluateFundingSqueeze(
     }
   }
 
+  // ── 6b. BTC Higher-Timeframe Regime Gate (for altcoins) ──────────────────
+  if (
+    normalizeSymbol(symbol) !== 'BTCUSDT' &&
+    context?.btcTrend &&
+    context.btcTrend !== 'NEUTRAL' &&
+    context.btcTrend !== squeezeSide
+  ) {
+    return {
+      signal: null,
+      status: 'NO_SIGNAL',
+      gateStage: 'BTC_REGIME',
+      side: squeezeSide,
+      reason: `${symbol}: Funding squeeze ${squeezeSide} blocked by opposing BTC regime (${context.btcTrend})`,
+      basisPct,
+      oiVelocity,
+      minutesToSettlement,
+    };
+  }
+
   // ── 7. Open Interest velocity crowding gate ──────────────────────────────
   if (oiVelocity !== undefined) {
     if (oiVelocity === null || !Number.isFinite(oiVelocity) || oiVelocity < config.minOiVelocity) {
@@ -384,12 +418,13 @@ export function evaluateFundingSqueeze(
     }
   }
 
-  // ── 8. Technical indicators & 15m candle confirmation ────────────────────
+  // ── 8. Technical indicators & 15m reversal turn confirmation ─────────────
   const atr = calculateATR(klines15m, 14);
   const vwap = calculateRollingVWAP(klines15m, config.vwapPeriodBars);
   const lastBar = klines15m.at(-1)!;
   const lastClose = lastBar.close;
-  const vwapDistPct = vwap > 0 ? Math.abs((lastClose - vwap) / vwap) * 100 : 99;
+  const signedVwapDistPct = vwap > 0 ? ((lastClose - vwap) / vwap) * 100 : 99;
+  const vwapDistPct = Math.abs(signedVwapDistPct);
   const volMult = calculateVolumeMultiplier(klines15m, 20);
 
   if (!Number.isFinite(atr) || atr <= 0) {
@@ -406,31 +441,34 @@ export function evaluateFundingSqueeze(
   }
 
   const barRange = Math.max(lastBar.high - lastBar.low, 1e-9);
+  const closePosInBar = (lastBar.close - lastBar.low) / barRange;
   if (squeezeSide === 'LONG') {
-    const bullishClose = lastBar.close >= lastBar.open;
+    const bullishClose = lastBar.close > lastBar.open && closePosInBar >= 0.5;
     const lowerWickRatio = (Math.min(lastBar.open, lastBar.close) - lastBar.low) / barRange;
-    if (!bullishClose && lowerWickRatio < 0.5) {
+    const strongHammer = lowerWickRatio >= 0.55 && closePosInBar >= 0.5;
+    if (!bullishClose && !strongHammer) {
       return {
         signal: null,
         status: 'NO_SIGNAL',
         gateStage: 'CANDLE_TRIGGER',
         side: squeezeSide,
-        reason: `${symbol}: LONG squeeze awaiting bullish 15m close or lower-wick rejection`,
+        reason: `${symbol}: LONG squeeze awaiting bullish 15m close in upper half or lower-wick hammer (no knife-catching)`,
         basisPct,
         oiVelocity,
         minutesToSettlement,
       };
     }
   } else {
-    const bearishClose = lastBar.close <= lastBar.open;
+    const bearishClose = lastBar.close < lastBar.open && closePosInBar <= 0.5;
     const upperWickRatio = (lastBar.high - Math.max(lastBar.open, lastBar.close)) / barRange;
-    if (!bearishClose && upperWickRatio < 0.5) {
+    const strongShootingStar = upperWickRatio >= 0.55 && closePosInBar <= 0.5;
+    if (!bearishClose && !strongShootingStar) {
       return {
         signal: null,
         status: 'NO_SIGNAL',
         gateStage: 'CANDLE_TRIGGER',
         side: squeezeSide,
-        reason: `${symbol}: SHORT squeeze awaiting bearish 15m close or upper-wick rejection`,
+        reason: `${symbol}: SHORT squeeze awaiting bearish 15m close in lower half or upper-wick rejection`,
         basisPct,
         oiVelocity,
         minutesToSettlement,
@@ -523,6 +561,23 @@ export function evaluateFundingSqueeze(
     };
   }
 
+  // ── 10b. Natural ATR stop-width guard (reject fat-tail volatile setups) ──
+  const maxNaturalStopPct = resolveFundingMaxNaturalStopPct(context?.maxNaturalStopPct);
+  const naturalStopPct = ((config.slAtrMult * atr) / lastClose) * 100;
+  if (maxNaturalStopPct > 0 && naturalStopPct > maxNaturalStopPct) {
+    return {
+      signal: null,
+      status: 'NO_SIGNAL',
+      gateStage: 'STOP_TOO_WIDE',
+      side: squeezeSide,
+      score: Math.round(confidence),
+      reason: `${symbol}: Funding squeeze ATR stop ${naturalStopPct.toFixed(2)}% exceeds ${maxNaturalStopPct.toFixed(2)}% cap (STOP_TOO_WIDE)`,
+      basisPct,
+      oiVelocity,
+      minutesToSettlement,
+    };
+  }
+
   // ── 11. Risk levels (structure-aware + R:R validated) ───────────────────
   const riskLevels = optimizeTpSlLevels({
     side: squeezeSide,
@@ -534,10 +589,10 @@ export function evaluateFundingSqueeze(
     tp2AtrMult: config.tp2AtrMult,
     tp3AtrMult: config.tp3AtrMult,
     minSlPct: 0.009,
-    maxSlPct: 0.08,
-    minTp1R: 1.2,
-    minTp2R: 2.1,
-    minTp3R: 3.2,
+    maxSlPct: 0.04,
+    minTp1R: 1.25,
+    minTp2R: 2.2,
+    minTp3R: 3.3,
     vwapTarget: vwap,
   });
 

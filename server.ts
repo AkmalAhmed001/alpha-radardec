@@ -27,7 +27,7 @@ import {
   isFundingPreScreenCandidate,
   resolveFundingPreset,
 } from './src/lib/strategies/engine_funding';
-import { evaluateSqueezeBreakout } from './src/lib/strategies/engine_squeeze_breakout';
+import { computeEmaTrend, evaluateSqueezeBreakout } from './src/lib/strategies/engine_squeeze_breakout';
 import {
   getSignalHistory,
   getSignalHistoryCount,
@@ -112,9 +112,10 @@ const REQUIRED_CANDLES = 200;
 const MIN_QUOTE_VOLUME_USD = Number(process.env.MIN_QUOTE_VOLUME_USD) || 5_000_000;
 // This deployment is intentionally scanner-only. No env var may enable order execution.
 const SCANNER_ONLY = true;
-// Funding Squeeze (funding-squeeze-v1) disabled by default after 12-day live audit (-84.27% gross / -52.01% net, 56% SL).
-// Set ENABLE_FUNDING_SQUEEZE=true only if re-evaluating a redesigned version.
-const ENABLE_FUNDING_SQUEEZE = process.env.ENABLE_FUNDING_SQUEEZE === 'true';
+// Rebuilt Funding Squeeze (funding-squeeze-v1) is enabled by default with $20M liquidity floor,
+// 4% natural stop cap, BTC regime alignment, directional VWAP guard, and confirmed reversal turn.
+// Set ENABLE_FUNDING_SQUEEZE=false to disable.
+const ENABLE_FUNDING_SQUEEZE = process.env.ENABLE_FUNDING_SQUEEZE !== 'false';
 const scanLimit = pLimit(8);
 const klineFetchLimit = pLimit(6);
 const paperSyncMutex = new Mutex();
@@ -155,11 +156,13 @@ function emptyGateBreakdown(): Record<FundingGateStage, number> {
     SETTLEMENT_WINDOW: 0,
     BASIS_MISMATCH: 0,
     MTF_REGIME: 0,
+    BTC_REGIME: 0,
     OI_CROWDING: 0,
     CANDLE_TRIGGER: 0,
     VWAP_DIST: 0,
     VOLUME: 0,
     CONFIDENCE: 0,
+    STOP_TOO_WIDE: 0,
     QUALIFIED: 0,
   };
 }
@@ -574,6 +577,24 @@ async function runTasks() {
     let symbolsScanned = 0;
     let errors = 0;
 
+    // Compute confirmed BTC higher-timeframe regime once per cycle (1h + 4h must agree)
+    let btcTrend: 'LONG' | 'SHORT' | 'NEUTRAL' = 'NEUTRAL';
+    try {
+      const [btc1h, btc4h] = await Promise.all([
+        getCachedScannerKlines('BTCUSDT', '1h'),
+        getCachedScannerKlines('BTCUSDT', '4h'),
+      ]);
+      if (btc1h.length >= 50 && btc4h.length >= 50) {
+        const t1h = computeEmaTrend(btc1h);
+        const t4h = computeEmaTrend(btc4h);
+        if (t1h !== 'NEUTRAL' && t1h === t4h) {
+          btcTrend = t1h;
+        }
+      }
+    } catch {
+      btcTrend = 'NEUTRAL';
+    }
+
     const evaluations = await Promise.all(
       symbols.map((symbol) => {
         const ticker = tickerMap.get(symbol);
@@ -621,7 +642,9 @@ async function runTasks() {
             symbolsScanned++;
 
             const v7Result = evaluateAlphaRadarV7(symbol, klines15m, klines1h, klines4h, ticker);
-            const squeezeBreakoutResult = evaluateSqueezeBreakout(symbol, klines15m, klines1h, klines4h, ticker);
+            const squeezeBreakoutResult = evaluateSqueezeBreakout(symbol, klines15m, klines1h, klines4h, ticker, {
+              btcTrend,
+            });
             const meanReversalSignal = evaluatePumpRejection(symbol, klines15m, ticker);
 
             const premium = premiumMap.get(symbol);
@@ -647,6 +670,7 @@ async function runTasks() {
                     minutesToSettlement: premium.minutesToSettlement,
                     oiVelocity,
                     preset: presetInUse,
+                    btcTrend,
                   })
                 : null;
 

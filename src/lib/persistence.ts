@@ -263,6 +263,7 @@ export interface AtomicAdmissionResult {
   reason?:
     | 'MAX_OPEN_PER_SYMBOL'
     | 'STOP_OUT_COOLDOWN'
+    | 'STRATEGY_LOSS_STREAK_PAUSE'
     | 'MAX_OPEN_POSITIONS'
     | 'MAX_SAME_DIRECTION'
     | 'MAX_PER_STRATEGY'
@@ -272,6 +273,45 @@ export interface AtomicAdmissionResult {
   trade?: Signal;
   snapshot?: PortfolioAdmissionSnapshot;
   openTradesAfter?: Signal[];
+}
+
+export const DEFAULT_STRATEGY_MAX_CONSECUTIVE_LOSSES = 3;
+export const DEFAULT_STRATEGY_LOSS_PAUSE_MS = 120 * 60_000; // 2 hours
+
+/**
+ * Durable per-strategy consecutive stop-loss circuit breaker.
+ * If the most recent N closed trades for a strategy are all stop-losses and the latest stop-out
+ * occurred within `pauseMs`, pauses new admissions for that strategy until `pauseMs` elapses.
+ */
+export function evaluateStrategyLossStreakPause(
+  strategy: string | undefined,
+  recentClosed: Signal[],
+  now: number,
+  maxConsecutiveLosses: number = DEFAULT_STRATEGY_MAX_CONSECUTIVE_LOSSES,
+  pauseMs: number = DEFAULT_STRATEGY_LOSS_PAUSE_MS
+): { paused: boolean; streak: number; pauseUntil?: number } {
+  if (maxConsecutiveLosses <= 0 || pauseMs <= 0) {
+    return { paused: false, streak: 0 };
+  }
+  const targetStrat = normalizeStrategyId(strategy || 'default');
+  const stratClosed = recentClosed
+    .filter((t) => normalizeStrategyId(t.strategy || t.strategy_name || 'default') === targetStrat)
+    .sort((a, b) => (b.closed_at ?? b.timestamp ?? 0) - (a.closed_at ?? a.timestamp ?? 0));
+
+  let streak = 0;
+  for (const trade of stratClosed) {
+    if (isStopLossClosure(trade)) {
+      streak++;
+    } else {
+      break;
+    }
+  }
+  if (streak < maxConsecutiveLosses) {
+    return { paused: false, streak };
+  }
+  const latestClosedAt = stratClosed[0]?.closed_at ?? stratClosed[0]?.timestamp ?? 0;
+  const pauseUntil = latestClosedAt + pauseMs;
+  return { paused: now < pauseUntil, streak, pauseUntil };
 }
 
 export interface AdmissionTransactionDriver {
@@ -290,11 +330,27 @@ export async function runAtomicAdmissionWithDriver(
     now?: number;
     cooldownMs?: number;
     portfolioLimits?: PortfolioRiskConfig;
+    maxConsecutiveStrategyLosses?: number;
+    strategyLossPauseMs?: number;
   }
 ): Promise<AtomicAdmissionResult> {
   const now = options?.now ?? Date.now();
   const cooldownMs = options?.cooldownMs ?? STOP_OUT_COOLDOWN_MS;
   const portfolioLimits = options?.portfolioLimits ?? PHASE1_CONFIG.portfolioRisk;
+  const maxConsecutiveLosses =
+    options?.maxConsecutiveStrategyLosses ??
+    (() => {
+      const raw = process.env.STRATEGY_MAX_CONSECUTIVE_LOSSES?.trim();
+      const parsed = raw ? Number(raw) : NaN;
+      return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : DEFAULT_STRATEGY_MAX_CONSECUTIVE_LOSSES;
+    })();
+  const strategyLossPauseMs =
+    options?.strategyLossPauseMs ??
+    (() => {
+      const raw = process.env.STRATEGY_LOSS_PAUSE_MINS?.trim();
+      const parsed = raw ? Number(raw) : NaN;
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed * 60_000 : DEFAULT_STRATEGY_LOSS_PAUSE_MS;
+    })();
   const normSym = normalizeSymbol(candidate.symbol);
 
   await driver.acquireLock(`paper_admission_${normSym}`);
@@ -313,7 +369,8 @@ export async function runAtomicAdmissionWithDriver(
     };
   }
 
-  const recentClosed = await driver.getRecentClosedSignals(now - cooldownMs);
+  const recentLookbackMs = Math.max(cooldownMs, strategyLossPauseMs * 3);
+  const recentClosed = await driver.getRecentClosedSignals(now - recentLookbackMs);
   const alreadyClosedSameId = driver.hasClosedSignalId
     ? await driver.hasClosedSignalId(candidateIds)
     : recentClosed.some((t) => candidateIds.includes(t.id) || t.sourceSignalId === candidate.id);
@@ -322,6 +379,23 @@ export async function runAtomicAdmissionWithDriver(
       admitted: false,
       reason: 'DUPLICATE_SIGNAL_ID',
       detail: `${normSym}: signal ${candidate.id} was already closed on this bar`,
+      openTradesAfter: openTrades,
+    };
+  }
+
+  const lossStreak = evaluateStrategyLossStreakPause(
+    candidate.strategy || candidate.strategy_name,
+    recentClosed,
+    now,
+    maxConsecutiveLosses,
+    strategyLossPauseMs
+  );
+  if (lossStreak.paused) {
+    const minsLeft = Math.max(1, Math.ceil(((lossStreak.pauseUntil ?? now) - now) / 60_000));
+    return {
+      admitted: false,
+      reason: 'STRATEGY_LOSS_STREAK_PAUSE',
+      detail: `${normSym}: strategy ${candidate.strategy || 'default'} paused after ${lossStreak.streak} consecutive SLs (${minsLeft}m remaining)`,
       openTradesAfter: openTrades,
     };
   }

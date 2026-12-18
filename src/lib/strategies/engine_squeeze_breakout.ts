@@ -27,19 +27,21 @@ import {
  */
 export const SQUEEZE_BREAKOUT_CONFIG = {
   requiredCandles: 200,
-  minQuoteVolumeUsd: 5_000_000,
+  minQuoteVolumeUsd: 20_000_000,
   bbPeriod: 20,
   bbStdDev: 2,
   squeezeLookbackBars: 80,
   squeezeCompressionWindow: 12,
-  maxSqueezeRatio: 0.90,
+  maxSqueezeRatio: 0.80,
   swingLookbackBars: 16,
-  minRelativeVolume20: 1.5,
+  minRelativeVolume20: 1.75,
   longRsiMin: 52,
-  longRsiMax: 74,
-  shortRsiMin: 26,
+  longRsiMax: 72,
+  shortRsiMin: 28,
   shortRsiMax: 48,
-  minScore: 65,
+  minScore: 72,
+  maxVwapExtensionPct: 3.5,
+  minBreakoutBodyRatio: 0.35,
   slAtrMultiple: 1.8,
   tpAtrMultiples: [2.2, 3.8, 5.5] as const,
 };
@@ -62,7 +64,7 @@ function median(values: number[]): number {
   return valid.length % 2 === 0 ? (valid[mid - 1] + valid[mid]) / 2 : valid[mid];
 }
 
-function emaTrend(klines: Kline[]): 'LONG' | 'SHORT' | 'NEUTRAL' {
+export function computeEmaTrend(klines: Kline[]): 'LONG' | 'SHORT' | 'NEUTRAL' {
   const closes = klines.map((k) => k.close);
   const ema20 = calculateEMA(closes, 20).at(-1) ?? NaN;
   const ema50 = calculateEMA(closes, 50).at(-1) ?? NaN;
@@ -73,6 +75,8 @@ function emaTrend(klines: Kline[]): 'LONG' | 'SHORT' | 'NEUTRAL' {
   return 'NEUTRAL';
 }
 
+const emaTrend = computeEmaTrend;
+
 export interface SqueezeEvaluationOptions {
   flags?: Partial<Phase2Flags>;
   /**
@@ -82,6 +86,11 @@ export interface SqueezeEvaluationOptions {
    * clamping the stop tighter would only raise the stop-out rate.
    */
   maxNaturalStopPct?: number;
+  /**
+   * Optional BTC higher-timeframe regime ('LONG' | 'SHORT' | 'NEUTRAL').
+   * When set, non-BTC altcoin breakouts opposing confirmed BTC trend are blocked.
+   */
+  btcTrend?: 'LONG' | 'SHORT' | 'NEUTRAL';
 }
 
 export const DEFAULT_SQUEEZE_MAX_NATURAL_STOP_PCT = 4.0;
@@ -116,7 +125,7 @@ export function evaluateSqueezeBreakout(
     return {
       signal: null,
       status: 'LOW_LIQUIDITY',
-      reason: `${symbol}: 24h quote volume below USD 5,000,000`,
+      reason: `${symbol}: 24h quote volume below USD ${SQUEEZE_BREAKOUT_CONFIG.minQuoteVolumeUsd.toLocaleString()}`,
     };
   }
 
@@ -198,35 +207,71 @@ export function evaluateSqueezeBreakout(
 
   const trend1h = emaTrend(klines1h);
   const trend4h = emaTrend(klines4h);
+  const barRange = Math.max(last.high - last.low, 1e-9);
+  const bodyRatio = Math.abs(close - last.open) / barRange;
+  const closePosInBar = (close - last.low) / barRange;
+  const vwapDistPct = ((close - vwap) / vwap) * 100;
 
   const isBullBreakout =
     close > upperNow &&
     close > priorSwingHigh &&
     close > last.open &&
+    bodyRatio >= SQUEEZE_BREAKOUT_CONFIG.minBreakoutBodyRatio &&
+    closePosInBar >= 0.65 &&
     rsi >= SQUEEZE_BREAKOUT_CONFIG.longRsiMin &&
     rsi <= SQUEEZE_BREAKOUT_CONFIG.longRsiMax &&
     trend1h === 'LONG' &&
-    trend4h !== 'SHORT';
+    trend4h === 'LONG';
 
   const isBearBreakout =
     close < lowerNow &&
     close < priorSwingLow &&
     close < last.open &&
+    bodyRatio >= SQUEEZE_BREAKOUT_CONFIG.minBreakoutBodyRatio &&
+    closePosInBar <= 0.35 &&
     rsi >= SQUEEZE_BREAKOUT_CONFIG.shortRsiMin &&
     rsi <= SQUEEZE_BREAKOUT_CONFIG.shortRsiMax &&
     trend1h === 'SHORT' &&
-    trend4h !== 'LONG';
+    trend4h === 'SHORT';
 
   if (!isBullBreakout && !isBearBreakout) {
     return {
       signal: null,
       status: 'NO_SIGNAL',
-      reason: `${symbol}: Squeeze active (ratio ${squeezeRatio.toFixed(2)}) but breakout/MTF gates not triggered`,
+      reason: `${symbol}: Squeeze active (ratio ${squeezeRatio.toFixed(2)}) but breakout/MTF/candle gates not triggered`,
     };
   }
 
   const side: 'LONG' | 'SHORT' = isBullBreakout ? 'LONG' : 'SHORT';
-  const direction = side === 'LONG' ? 1 : -1;
+
+  // Block chasing breakouts already overextended past 24h VWAP in the breakout direction
+  if (
+    (side === 'LONG' && vwapDistPct > SQUEEZE_BREAKOUT_CONFIG.maxVwapExtensionPct) ||
+    (side === 'SHORT' && vwapDistPct < -SQUEEZE_BREAKOUT_CONFIG.maxVwapExtensionPct)
+  ) {
+    return {
+      signal: null,
+      status: 'NO_SIGNAL',
+      reason: `${symbol}: Squeeze breakout ${side} overextended from VWAP (${vwapDistPct.toFixed(2)}% > ${SQUEEZE_BREAKOUT_CONFIG.maxVwapExtensionPct}%)`,
+      side,
+    };
+  }
+
+  // Block altcoin breakouts opposing confirmed BTC higher-timeframe trend
+  const normSym = normalizeSymbol(symbol);
+  if (
+    normSym !== 'BTCUSDT' &&
+    options?.btcTrend &&
+    options.btcTrend !== 'NEUTRAL' &&
+    options.btcTrend !== side
+  ) {
+    return {
+      signal: null,
+      status: 'NO_SIGNAL',
+      reason: `${symbol}: Squeeze breakout ${side} blocked by opposing BTC regime (${options.btcTrend})`,
+      side,
+    };
+  }
 
   // Weighted quality score (0-100)
   const squeezeScore = clamp(((SQUEEZE_BREAKOUT_CONFIG.maxSqueezeRatio - squeezeRatio) / 0.45) * 100, 40, 100);
@@ -270,7 +315,6 @@ export function evaluateSqueezeBreakout(
 
   const bandSpan = upperNow - lowerNow;
   const bbPos = bandSpan > 0 ? (close - lowerNow) / bandSpan : 0.5;
-  const vwapDistPct = ((close - vwap) / vwap) * 100;
   const vciComposite = clamp(volumeScore * 0.55 + squeezeScore * 0.45);
 
   const [tp1Mult, tp2Mult, tp3Mult] = SQUEEZE_BREAKOUT_CONFIG.tpAtrMultiples;
