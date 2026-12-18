@@ -306,6 +306,35 @@ export function computeFundingCost(params: ComputeFundingCostOptions): FundingCo
   };
 }
 
+export interface FundingAnomaly {
+  kind: 'SETTLEMENT' | 'TOTAL';
+  fundingTime?: number;
+  fundingRate?: number;
+  pct: number;
+}
+
+/**
+ * Diagnostic only: flags single settlements or totals that are unusually large (credit OR debit) so they can
+ * be verified against Binance /fapi/v1/fundingRate. Never alters PnL: extreme funding on thin alts is real,
+ * and the 12-day audit's +6% to +8% credits have not been shown to be a unit error.
+ */
+export function findFundingAnomalies(
+  result: Pick<FundingCostResult, 'funding_pct' | 'funding_settlements'>,
+  perSettlementPct = 1.0,
+  totalPct = 2.0
+): FundingAnomaly[] {
+  const out: FundingAnomaly[] = [];
+  for (const s of result.funding_settlements ?? []) {
+    if (Number.isFinite(s.fundingCostPct) && Math.abs(s.fundingCostPct) > perSettlementPct) {
+      out.push({ kind: 'SETTLEMENT', fundingTime: s.fundingTime, fundingRate: s.fundingRate, pct: s.fundingCostPct });
+    }
+  }
+  if (typeof result.funding_pct === 'number' && Number.isFinite(result.funding_pct) && Math.abs(result.funding_pct) > totalPct) {
+    out.push({ kind: 'TOTAL', pct: result.funding_pct });
+  }
+  return out;
+}
+
 export function exitReasonToCostCategory(exitReason?: string): ExitCostCategory {
   if (
     exitReason === 'TP1_TARGET' ||

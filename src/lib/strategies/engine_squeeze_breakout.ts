@@ -75,6 +75,25 @@ function emaTrend(klines: Kline[]): 'LONG' | 'SHORT' | 'NEUTRAL' {
 
 export interface SqueezeEvaluationOptions {
   flags?: Partial<Phase2Flags>;
+  /**
+   * Reject setups whose natural ATR stop (slAtrMultiple x ATR / price) is wider than this percent.
+   * Defaults to SQUEEZE_MAX_STOP_PCT (4.0). 0 disables. The 12-day live audit showed fat-tail
+   * stop-outs (-6.5% to -9.8%) on high-ATR thin altcoins; rejecting them keeps R:R intact, whereas
+   * clamping the stop tighter would only raise the stop-out rate.
+   */
+  maxNaturalStopPct?: number;
+}
+
+export const DEFAULT_SQUEEZE_MAX_NATURAL_STOP_PCT = 4.0;
+
+export function resolveSqueezeMaxNaturalStopPct(
+  override?: number,
+  env: Record<string, string | undefined> = process.env
+): number {
+  const envVal = env.SQUEEZE_MAX_STOP_PCT?.trim();
+  const raw = override ?? (envVal ? Number(envVal) : NaN);
+  if (Number.isFinite(raw) && raw >= 0) return raw;
+  return DEFAULT_SQUEEZE_MAX_NATURAL_STOP_PCT;
 }
 
 export function evaluateSqueezeBreakout(
@@ -83,7 +102,7 @@ export function evaluateSqueezeBreakout(
   klines1h: Kline[],
   klines4h: Kline[],
   ticker?: Ticker,
-  _options?: SqueezeEvaluationOptions
+  options?: SqueezeEvaluationOptions
 ): SqueezeBreakoutEvaluation {
   if ([klines15m, klines1h, klines4h].some((s) => s.length < SQUEEZE_BREAKOUT_CONFIG.requiredCandles)) {
     return {
@@ -232,6 +251,18 @@ export function evaluateSqueezeBreakout(
       signal: null,
       status: 'NO_SIGNAL',
       reason: `${symbol}: Squeeze breakout score ${totalScore} below ${SQUEEZE_BREAKOUT_CONFIG.minScore}`,
+      score: totalScore,
+      side,
+    };
+  }
+
+  const maxNaturalStopPct = resolveSqueezeMaxNaturalStopPct(options?.maxNaturalStopPct);
+  const naturalStopPct = ((SQUEEZE_BREAKOUT_CONFIG.slAtrMultiple * atr) / close) * 100;
+  if (maxNaturalStopPct > 0 && naturalStopPct > maxNaturalStopPct) {
+    return {
+      signal: null,
+      status: 'NO_SIGNAL',
+      reason: `${symbol}: Squeeze breakout ATR stop ${naturalStopPct.toFixed(2)}% exceeds ${maxNaturalStopPct.toFixed(2)}% cap (STOP_TOO_WIDE)`,
       score: totalScore,
       side,
     };

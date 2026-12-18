@@ -152,7 +152,12 @@ jobs:
             --desired-count 1 \
             --force-new-deployment
 
-          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          # ALB connection draining (300s) + task boot/health check can take ~11m, slightly exceeding
+          # aws ecs wait services-stable's 10m default. Retry once for a 20m total stability window.
+          if ! aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"; then
+            echo "First services-stable wait reached 10m limit; waiting one additional window..."
+            aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          fi
 
       - name: Publish deployment summary
         env:

@@ -12,6 +12,7 @@ import {
 import {
   computeFundingCost,
   computeTradeCostAccounting,
+  findFundingAnomalies,
   exitReasonToCostCategory,
   HistoricalFundingRatePoint,
 } from './costs';
@@ -760,6 +761,15 @@ export function finalizeClosedTradeCosts(
     fundingIntervalHours,
     costModel,
   });
+
+  const fundingAnomalies = findFundingAnomalies(breakdown);
+  if (fundingAnomalies.length > 0) {
+    console.warn(
+      `[FUNDING ANOMALY] ${closedTrade.symbol} ${closedTrade.type} ${closedTrade.id}: funding_pct=${breakdown.funding_pct?.toFixed(3)}% ` +
+        `(negative = credit) held ${((closedAt - openedAt) / 3_600_000).toFixed(1)}h; ` +
+        `verify against /fapi/v1/fundingRate: ${JSON.stringify(fundingAnomalies)}`
+    );
+  }
 
   if (rawFinalPnl === null && partialExits.length === 0) {
     return {

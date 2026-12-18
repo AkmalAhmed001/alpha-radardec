@@ -185,6 +185,7 @@ TRADING_MODE=paper  # CHANGE TO 'live' ONLY AFTER TESTING
 # Risk Management
 MAX_DAILY_LOSS=20
 MAX_CONCURRENT_POSITIONS=7
+SQUEEZE_MAX_STOP_PCT=4.0  # reject squeeze-breakout setups with ATR stop wider than this % (0 disables)
 
 # Optional: News & Analytics
 COINSTATS_API_KEY=...

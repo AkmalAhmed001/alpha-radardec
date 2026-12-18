@@ -12,6 +12,20 @@ import {
 // =============================================================================
 // TIER 2: ASSEMBLING OI / FUNDING RATES (NON-BLOCKING DICTIONARY LAYER)
 // =============================================================================
+const rejectionLogLastSeen = new Map<string, number>();
+
+/** True at most once per `windowMs` for a given key (default: one 15m candle), so a persistent rejection
+ *  re-evaluated every 60s does not flood CloudWatch. Internal map is bounded. */
+export function shouldLogRejection(key: string, now: number = Date.now(), windowMs: number = 15 * 60_000): boolean {
+  const last = rejectionLogLastSeen.get(key);
+  if (last !== undefined && now - last < windowMs) return false;
+  rejectionLogLastSeen.set(key, now);
+  if (rejectionLogLastSeen.size > 5000) {
+    for (const [k, t] of rejectionLogLastSeen) if (now - t >= windowMs) rejectionLogLastSeen.delete(k);
+  }
+  return true;
+}
+
 export interface OIFundingGate {
   symbol: string;
   oiVelocity: number;       // velocity over 4 hours (e.g. % change or ratio)
@@ -236,7 +250,7 @@ export function evaluatePumpRejection(
   const volumeGate = volMult >= minVolumeMult;
 
   if (!volumeGate) {
-    if (Math.abs(changePct) >= CONFIG.MIN_CHANGE_PCT) {
+    if (Math.abs(changePct) >= CONFIG.MIN_CHANGE_PCT && shouldLogRejection(`${symbol}:no-climax`)) {
       console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: No Liquidation Climax (${volMult.toFixed(2)}x < ${minVolumeMult}x Volume for regime ${context?.regime !== undefined ? MarketRegime[context.regime] : 'default'})`);
     }
     return null;
@@ -261,7 +275,9 @@ export function evaluatePumpRejection(
   else if (combinedMove > 40) movePhase = 'MID';
 
   if (movePhase === 'EARLY') {
-    console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: Alpha Mean disabled in EARLY phase.`);
+    if (shouldLogRejection(`${symbol}:early-phase`)) {
+      console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: Alpha Mean disabled in EARLY phase.`);
+    }
     return null;
   }
 
@@ -272,11 +288,11 @@ export function evaluatePumpRejection(
   
   if (isShort) {
     if (currentRSI < CONFIG.MIN_RSI_SHORT) {
-      console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: RSI too low for SHORT (${currentRSI.toFixed(1)} < ${CONFIG.MIN_RSI_SHORT})`);
+      if (shouldLogRejection(`${symbol}:rsi-short`)) console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: RSI too low for SHORT (${currentRSI.toFixed(1)} < ${CONFIG.MIN_RSI_SHORT})`);
       return null;
     }
     if (vwapDist < CONFIG.MIN_VWAP_DIST) {
-      console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: Insufficient VWAP distance (${vwapDist.toFixed(2)}% < ${CONFIG.MIN_VWAP_DIST}%)`);
+      if (shouldLogRejection(`${symbol}:vwap-short`)) console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: Insufficient VWAP distance (${vwapDist.toFixed(2)}% < ${CONFIG.MIN_VWAP_DIST}%)`);
       return null;
     }
   } else {
@@ -312,7 +328,7 @@ export function evaluatePumpRejection(
   confidence = Math.min(confidence, 100);
 
   if (confidence < CONFIG.MIN_CONFIDENCE) {
-    console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: Low Confidence (${confidence.toFixed(0)}% < ${CONFIG.MIN_CONFIDENCE}%)`);
+    if (shouldLogRejection(`${symbol}:low-confidence`)) console.log(`[AUDIT AM v6.0] ${symbol} REJECTED: Low Confidence (${confidence.toFixed(0)}% < ${CONFIG.MIN_CONFIDENCE}%)`);
     return null;
   }
 

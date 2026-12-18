@@ -18,6 +18,7 @@ import {
 import {
   computeFundingCost,
   computeTradeCostAccounting,
+  findFundingAnomalies,
   getExpectedFundingSettlementTimestamps,
   inferFundingIntervalHours,
 } from './costs';
@@ -67,9 +68,9 @@ import {
 } from './analytics';
 import { buildPaperTradesCsv, PAPER_CSV_LEGACY_HEADERS } from './csv';
 import { evaluateAlphaRadarV7 } from './strategies/engine_v7_mtf';
-import { evaluateSqueezeBreakout } from './strategies/engine_squeeze_breakout';
+import { evaluateSqueezeBreakout, resolveSqueezeMaxNaturalStopPct } from './strategies/engine_squeeze_breakout';
 import { evaluateFundingSqueeze } from './strategies/engine_funding';
-import { evaluatePumpRejection } from './strategies/pump_rejection';
+import { evaluatePumpRejection, shouldLogRejection } from './strategies/pump_rejection';
 import type { Kline, Signal, Ticker } from '../types';
 
 function makeSignal(overrides: Partial<Signal> = {}): Signal {
@@ -1650,5 +1651,64 @@ describe('Phase 1 — 30 Comprehensive Verification Checks', () => {
     const resFallback = await runAtomicAdmissionWithDriver(driverFallback, () => simulateTrade(sig), sig);
     expect(resFallback.admitted).toBe(false);
     expect(resFallback.reason).toBe('DUPLICATE_SIGNAL_ID');
+  });
+});
+
+describe('Audit follow-ups: stop-width guard, funding anomalies, rejection-log dedupe', () => {
+  const conf = () => uptrendCandles(200, 60 * 60_000);
+  const macro = () => uptrendCandles(200, 4 * 60 * 60_000);
+
+  it('rejects squeeze-breakout setups whose natural ATR stop exceeds the cap, and accepts them under a wider cap', () => {
+    const k = squeezeLongBreakoutCandles();
+    const tkr = makeTicker('BTCUSDT', 100);
+    const open = evaluateSqueezeBreakout('BTCUSDT', k, conf(), macro(), tkr, { maxNaturalStopPct: 0 });
+    expect(open.status).toBe('SIGNAL');
+    const stopPct = open.signal!.risk!.risk_pct;
+    expect(stopPct).toBeGreaterThan(0);
+
+    const tight = evaluateSqueezeBreakout('BTCUSDT', k, conf(), macro(), tkr, { maxNaturalStopPct: 0.5 });
+    expect(tight.status).toBe('NO_SIGNAL');
+    expect(tight.signal).toBeNull();
+    expect(tight.reason).toContain('STOP_TOO_WIDE');
+
+    const wide = evaluateSqueezeBreakout('BTCUSDT', k, conf(), macro(), tkr, { maxNaturalStopPct: 50 });
+    expect(wide.status).toBe('SIGNAL');
+  });
+
+  it('resolves the stop cap: explicit override > env > default 4.0; invalid or blank falls back to default', () => {
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, {})).toBe(4.0);
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '' })).toBe(4.0);
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '   ' })).toBe(4.0);
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '3' })).toBe(3);
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '0' })).toBe(0);
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: 'abc' })).toBe(4.0);
+    expect(resolveSqueezeMaxNaturalStopPct(5, { SQUEEZE_MAX_STOP_PCT: '3' })).toBe(5);
+  });
+
+  it('funding anomaly detector flags big credits/debits but leaves normal funding alone', () => {
+    const H8 = 8 * 3_600_000;
+    const open = Date.UTC(2026, 11, 11, 20, 0);
+    const close = open + 3 * H8 + 1;
+    const rates = [1, 2, 3].map((i) => ({ fundingTime: Math.floor(open / H8) * H8 + i * H8, fundingRate: -0.02 }));
+    const long = computeFundingCost({ side: 'LONG', openedAt: open, closedAt: close, initialQty: 1, historicalRates: rates });
+    // LONG with negative rate receives funding: credit => negative funding_pct
+    expect(long.funding_pct).toBeCloseTo(-6, 6);
+    expect(findFundingAnomalies(long).map((a) => a.kind)).toEqual(['SETTLEMENT', 'SETTLEMENT', 'SETTLEMENT', 'TOTAL']);
+
+    const short = computeFundingCost({ side: 'SHORT', openedAt: open, closedAt: close, initialQty: 1, historicalRates: rates });
+    expect(short.funding_pct).toBeCloseTo(6, 6); // SHORT pays when rate is negative
+
+    const calm = rates.map((r) => ({ ...r, fundingRate: 0.0001 }));
+    const normal = computeFundingCost({ side: 'LONG', openedAt: open, closedAt: close, initialQty: 1, historicalRates: calm });
+    expect(findFundingAnomalies(normal)).toEqual([]);
+  });
+
+  it('rejection log gate allows one line per key per window and re-arms after it', () => {
+    const t0 = 1_800_000_000_000;
+    expect(shouldLogRejection('CLOUSDT:no-climax', t0)).toBe(true);
+    expect(shouldLogRejection('CLOUSDT:no-climax', t0 + 60_000)).toBe(false);
+    expect(shouldLogRejection('CLOUSDT:no-climax', t0 + 14 * 60_000)).toBe(false);
+    expect(shouldLogRejection('OTHERUSDT:no-climax', t0 + 60_000)).toBe(true);
+    expect(shouldLogRejection('CLOUSDT:no-climax', t0 + 15 * 60_000)).toBe(true);
   });
 });
