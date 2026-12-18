@@ -90,7 +90,8 @@ export function resolveSqueezeMaxNaturalStopPct(
   override?: number,
   env: Record<string, string | undefined> = process.env
 ): number {
-  const raw = override ?? (env.SQUEEZE_MAX_STOP_PCT !== undefined ? Number(env.SQUEEZE_MAX_STOP_PCT) : NaN);
+  const envVal = env.SQUEEZE_MAX_STOP_PCT?.trim();
+  const raw = override ?? (envVal ? Number(envVal) : NaN);
   if (Number.isFinite(raw) && raw >= 0) return raw;
   return DEFAULT_SQUEEZE_MAX_NATURAL_STOP_PCT;
 }

@@ -1675,8 +1675,10 @@ describe('Audit follow-ups: stop-width guard, funding anomalies, rejection-log d
     expect(wide.status).toBe('SIGNAL');
   });
 
-  it('resolves the stop cap: explicit override > env > default 4.0; invalid falls back to default', () => {
+  it('resolves the stop cap: explicit override > env > default 4.0; invalid or blank falls back to default', () => {
     expect(resolveSqueezeMaxNaturalStopPct(undefined, {})).toBe(4.0);
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '' })).toBe(4.0);
+    expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '   ' })).toBe(4.0);
     expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '3' })).toBe(3);
     expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: '0' })).toBe(0);
     expect(resolveSqueezeMaxNaturalStopPct(undefined, { SQUEEZE_MAX_STOP_PCT: 'abc' })).toBe(4.0);
