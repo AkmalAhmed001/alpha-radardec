@@ -79,8 +79,8 @@ const liquidTicker: Ticker = {
   symbol: 'TESTUSDT',
   price: 100,
   priceChangePercent: 999,
-  quoteVolume: 10_000_000,
-  volume: 100_000
+  quoteVolume: 25_000_000,
+  volume: 250_000
 };
 
 describe('Alpha Radar V7.0 scanner safeguards', () => {

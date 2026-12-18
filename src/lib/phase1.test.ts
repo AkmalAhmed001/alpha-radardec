@@ -50,6 +50,7 @@ import {
   AdmissionTransactionDriver,
   buildRejectionDedupId,
   ClosureTransactionDriver,
+  evaluateStrategyLossStreakPause,
   isPgUniqueViolation,
   runAtomicAdmissionWithDriver,
   runAtomicClosureWithDriver,
@@ -69,7 +70,7 @@ import {
 import { buildPaperTradesCsv, PAPER_CSV_LEGACY_HEADERS } from './csv';
 import { evaluateAlphaRadarV7 } from './strategies/engine_v7_mtf';
 import { evaluateSqueezeBreakout, resolveSqueezeMaxNaturalStopPct } from './strategies/engine_squeeze_breakout';
-import { evaluateFundingSqueeze } from './strategies/engine_funding';
+import { evaluateFundingSqueeze, resolveFundingMaxNaturalStopPct } from './strategies/engine_funding';
 import { evaluatePumpRejection, shouldLogRejection } from './strategies/pump_rejection';
 import type { Kline, Signal, Ticker } from '../types';
 
@@ -1710,5 +1711,108 @@ describe('Audit follow-ups: stop-width guard, funding anomalies, rejection-log d
     expect(shouldLogRejection('CLOUSDT:no-climax', t0 + 14 * 60_000)).toBe(false);
     expect(shouldLogRejection('OTHERUSDT:no-climax', t0 + 60_000)).toBe(true);
     expect(shouldLogRejection('CLOUSDT:no-climax', t0 + 15 * 60_000)).toBe(true);
+  });
+
+  it('blocks altcoin squeeze-breakout LONG when BTC regime is SHORT, while allowing BTCUSDT or aligned BTC', () => {
+    const k = squeezeLongBreakoutCandles();
+    const altTkr = makeTicker('SOLUSDT', 100);
+    const blocked = evaluateSqueezeBreakout('SOLUSDT', k, conf(), macro(), altTkr, {
+      btcTrend: 'SHORT',
+      maxNaturalStopPct: 0,
+    });
+    expect(blocked.status).toBe('NO_SIGNAL');
+    expect(blocked.reason).toContain('opposing BTC regime');
+
+    const aligned = evaluateSqueezeBreakout('SOLUSDT', k, conf(), macro(), altTkr, {
+      btcTrend: 'LONG',
+      maxNaturalStopPct: 0,
+    });
+    expect(aligned.status).toBe('SIGNAL');
+
+    const lowLiq = evaluateSqueezeBreakout('TINYUSDT', k, conf(), macro(), { ...altTkr, quoteVolume: 10_000_000 });
+    expect(lowLiq.status).toBe('LOW_LIQUIDITY');
+  });
+
+  it('resolves funding max stop cap safely (blank env falls back to 4.0) and blocks wide stops or falling knives', () => {
+    expect(resolveFundingMaxNaturalStopPct(undefined, {})).toBe(4.0);
+    expect(resolveFundingMaxNaturalStopPct(undefined, { FUNDING_MAX_STOP_PCT: '' })).toBe(4.0);
+    expect(resolveFundingMaxNaturalStopPct(undefined, { FUNDING_MAX_STOP_PCT: '   ' })).toBe(4.0);
+    expect(resolveFundingMaxNaturalStopPct(undefined, { FUNDING_MAX_STOP_PCT: '3.5' })).toBe(3.5);
+    expect(resolveFundingMaxNaturalStopPct(undefined, { FUNDING_MAX_STOP_PCT: '0' })).toBe(0);
+
+    const entry = longPullbackCandles();
+    const tkr = makeTicker('SOLUSDT', 100);
+
+    const wideRejected = evaluateFundingSqueeze('SOLUSDT', entry, tkr, -0.0009, -0.0007, {
+      klines1h: conf(),
+      klines4h: macro(),
+      basisPct: -0.06,
+      minutesToSettlement: 45,
+      oiVelocity: 0.045,
+      maxNaturalStopPct: 0.2,
+    });
+    expect(wideRejected.status).toBe('NO_SIGNAL');
+    expect(wideRejected.gateStage).toBe('STOP_TOO_WIDE');
+
+    const btcBlocked = evaluateFundingSqueeze('SOLUSDT', entry, tkr, -0.0009, -0.0007, {
+      klines1h: conf(),
+      klines4h: macro(),
+      basisPct: -0.06,
+      minutesToSettlement: 45,
+      oiVelocity: 0.045,
+      btcTrend: 'SHORT',
+    });
+    expect(btcBlocked.status).toBe('NO_SIGNAL');
+    expect(btcBlocked.gateStage).toBe('BTC_REGIME');
+  });
+
+  it('pauses strategy admissions after 3 consecutive SLs and resumes after pause window or a win', async () => {
+    const now = 1_800_000_000_000;
+    const mkSl = (id: string, minsAgo: number) =>
+      makeSignal({
+        id,
+        symbol: `${id}USDT`,
+        strategy: 'squeeze-breakout-v1',
+        outcome: 'SL',
+        exit_reason: 'STOP_LOSS',
+        closed_at: now - minsAgo * 60_000,
+      });
+
+    const threeSls = [mkSl('A', 90), mkSl('B', 60), mkSl('C', 20)];
+    const paused = evaluateStrategyLossStreakPause('squeeze-breakout-v1', threeSls, now);
+    expect(paused.paused).toBe(true);
+    expect(paused.streak).toBe(3);
+
+    // Other strategy is unaffected
+    const otherStrat = evaluateStrategyLossStreakPause('funding-squeeze-v1', threeSls, now);
+    expect(otherStrat.paused).toBe(false);
+
+    // Resumes once a win breaks the streak
+    const withWin = [
+      ...threeSls,
+      makeSignal({
+        id: 'W',
+        symbol: 'WUSDT',
+        strategy: 'squeeze-breakout-v1',
+        outcome: 'TP',
+        exit_reason: 'TRAILING_TP',
+        closed_at: now - 5 * 60_000,
+      }),
+    ];
+    expect(evaluateStrategyLossStreakPause('squeeze-breakout-v1', withWin, now).paused).toBe(false);
+
+    // Enforced inside runAtomicAdmissionWithDriver
+    const candidate = makeSignal({ id: 'NEW-SIG', symbol: 'NEWUSDT', strategy: 'squeeze-breakout-v1' });
+    const driver: AdmissionTransactionDriver = {
+      acquireLock: async () => {},
+      getOpenSignals: async () => [],
+      getRecentClosedSignals: async () => threeSls,
+      insertActiveSignal: async () => {
+        throw new Error('should not admit while strategy is paused');
+      },
+    };
+    const res = await runAtomicAdmissionWithDriver(driver, () => simulateTrade(candidate), candidate, { now });
+    expect(res.admitted).toBe(false);
+    expect(res.reason).toBe('STRATEGY_LOSS_STREAK_PAUSE');
   });
 });
